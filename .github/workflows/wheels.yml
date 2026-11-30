@@ -31,6 +31,9 @@ jobs:
           - os-name: Linux
             platform: linux-x86_64
             build-os: ubuntu-24.04
+          - os-name: Linux ARM
+            platform: linux-aarch64
+            build-os: ubuntu-24.04-arm
           - os-name: Windows
             platform: windows-x86_64
             build-os: windows-2022

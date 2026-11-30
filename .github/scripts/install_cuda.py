@@ -33,6 +33,19 @@ ARCHIVES = {
             "7a1a5b652e5ef85c82b721d10672fc9a2dbaab44e9bd3c65a69517bf53998c35",
         ),
     ],
+    # Arm64 Linux. NVIDIA calls this "linux-sbsa" (Arm server) and keeps "linux-aarch64"
+    # for Jetson, which is not a platform OptiX runs on. The key here is the platform
+    # name that the wheels and the workflows use.
+    "linux-aarch64": [
+        (
+            "cuda_cudart/linux-sbsa/cuda_cudart-linux-sbsa-12.9.79-archive.tar.xz",
+            "8b422a3b2cb8452cb678181b0bf9d7aa7342df168b5319c5488ae3b8514101fc",
+        ),
+        (
+            "cuda_nvcc/linux-sbsa/cuda_nvcc-linux-sbsa-12.9.86-archive.tar.xz",
+            "0aa1fce92dbae76c059c27eefb9d0ffb58e1291151e44ff7c7f1fc2dd9376c0d",
+        ),
+    ],
     "windows-x86_64": [
         (
             "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.9.79-archive.zip",

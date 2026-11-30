@@ -76,8 +76,11 @@ skip = ["*-musllinux_*"]
 build-verbosity = 1
 
 [tool.cibuildwheel.linux]
-archs = ["x86_64"]
+# Build for the architecture of the runner: x86_64 on ubuntu-24.04 and aarch64 on
+# ubuntu-24.04-arm. Wheels are built natively, never under emulation.
+archs = ["auto64"]
 manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"
 # libcuda.so.1 comes from the NVIDIA driver on the user's machine. Without the
 # exclusion auditwheel bundles the driver of the build machine into the wheel.
 repair-wheel-command = "auditwheel repair --exclude libcuda.so.1 -w {dest_dir} {wheel}"

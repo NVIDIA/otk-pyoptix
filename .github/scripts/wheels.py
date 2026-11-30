@@ -35,10 +35,16 @@ PACKAGES = {"optix"}
 # that setting was lost, and the wheel would not import without a CUDA Toolkit.
 CUDA_RUNTIME_LIBRARIES = (b"cudart64_", b"libcudart.so")
 
-# Platform tags of the wheels that each platform workflow builds.
-_MANYLINUX = r"manylinux(?:_\d+_\d+|\d+)_x86_64"
+# Platform tags of the wheels that each platform workflow builds. auditwheel may
+# give a wheel several manylinux tags, such as "manylinux_2_17_aarch64.manylinux2014_aarch64".
+def _manylinux(arch: str) -> re.Pattern:
+    tag = rf"manylinux(?:_\d+_\d+|\d+)_{arch}"
+    return re.compile(rf"{tag}(?:\.{tag})*")
+
+
 PLATFORM_TAGS = {
-    "linux-x86_64": re.compile(rf"{_MANYLINUX}(?:\.{_MANYLINUX})*"),
+    "linux-x86_64": _manylinux("x86_64"),
+    "linux-aarch64": _manylinux("aarch64"),
     "windows-x86_64": re.compile(r"win_amd64"),
 }
 
@@ -142,6 +148,9 @@ def collect(tag: str, wheel_dirs: dict[str, Path], sdist_dir: Path, out_dir: Pat
     if not re.fullmatch(r"v\d.*", tag):
         raise SystemExit(f"Tag must look like v<version>, got {tag}")
     version = tag.removeprefix("v")
+    # A release without the wheels of one platform would publish without any error.
+    if missing := sorted(set(PLATFORM_TAGS) - set(wheel_dirs)):
+        raise SystemExit(f"A release needs wheels for every platform, missing {missing}")
 
     out_dir.mkdir(parents=True)
     for platform, directory in wheel_dirs.items():
