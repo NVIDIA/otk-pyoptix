@@ -18,11 +18,11 @@ on:
   workflow_call:
     inputs:
       platform:
-        description: CUDA redistributable platform, e.g. linux-x86_64
+        description: Platform to build, one of the platforms in install_cuda.py, e.g. linux-aarch64
         required: true
         type: string
       build-os:
-        description: GitHub-hosted runner that builds the wheels
+        description: GitHub-hosted runner that builds the wheels. Linux wheels are built natively, so it must have the architecture of the platform.
         required: true
         type: string
     outputs:
@@ -51,6 +51,7 @@ jobs:
           enable-cache: false
       # Linux wheels are built in a manylinux container, which installs its own
       # CUDA Toolkit components below. Windows builds run directly on the runner.
+      # The container has the architecture of the runner.
       - name: Install CUDA Toolkit components
         if: startsWith(inputs.platform, 'windows')
         shell: bash
@@ -61,7 +62,7 @@ jobs:
       - name: Build wheels
         uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
         env:
-          CIBW_BEFORE_ALL_LINUX: python3 {project}/.github/scripts/install_cuda.py --platform linux-x86_64 --prefix /opt/cuda
+          CIBW_BEFORE_ALL_LINUX: python3 {project}/.github/scripts/install_cuda.py --platform ${{ inputs.platform }} --prefix /opt/cuda
           CIBW_ENVIRONMENT_LINUX: >-
             CUDA_PATH=/opt/cuda
             CUDAToolkit_ROOT=/opt/cuda
