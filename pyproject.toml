@@ -1,7 +1,8 @@
 [build-system]
 requires = [
     "scikit-build-core>=0.12",
-    "pybind11>=2.13.0",
+    # nanobind 3 requires Python 3.10 or newer.
+    "nanobind>=3.1",
 ]
 build-backend = "scikit_build_core.build"
 
@@ -10,7 +11,7 @@ name = "pyoptix"
 version = "9.1.2"
 description = "Python bindings for NVIDIA OptiX ray tracing SDK"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = "BSD-3-Clause"
 license-files = ["LICENSE.txt", "OptiX_LICENSE.txt"]
 authors = [
@@ -23,7 +24,6 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "Programming Language :: C++",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -70,7 +70,7 @@ sdist.exclude = [".claude"]
 # Wheels are built by .github/workflows/build-platform.yml, which also sets up CUDA.
 [tool.cibuildwheel]
 # Keep in sync with the Python classifiers above.
-build = ["cp39-*", "cp310-*", "cp311-*", "cp312-*"]
+build = ["cp310-*", "cp311-*", "cp312-*"]
 # The CUDA driver library does not exist on musl.
 skip = ["*-musllinux_*"]
 build-verbosity = 1

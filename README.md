@@ -23,7 +23,7 @@ git clone https://github.com/NVIDIA/otk-pyoptix
 ### Dependencies
 
 #### Python
-Python versions 3.9+ are supported.
+Python versions 3.10+ are supported.
 
 #### CUDA Toolkit
 Install [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) version 10.0 or newer.
