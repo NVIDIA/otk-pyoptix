@@ -3,10 +3,12 @@
 // license that can be found in the LICENSE file.
 
 
-#include <pybind11/numpy.h>
-#include <pybind11/operators.h>
-#include <pybind11/pybind11.h>
-#include <pybind11/stl.h>
+#include <nanobind/operators.h>
+#include <nanobind/nanobind.h>
+#include <nanobind/stl/optional.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/unique_ptr.h>
+#include <nanobind/stl/vector.h>
 
 #define NOMINMAX 
 #include <optix.h>
@@ -16,14 +18,20 @@
 #include <optix_stack_size.h>
 
 #include <algorithm>
-#include <cstdint>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <iterator>
 #include <memory>
+#include <optional>
 #include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
 #include <cuda_runtime.h>
 
 
-namespace py = pybind11;
+namespace nb = nanobind;
 
 #define PYOPTIX_CHECK( call )                                                  \
     do                                                                         \
@@ -93,9 +101,72 @@ void context_log_cb(
     );
 
 void convertBuildInputs(
-    py::list build_inputs_in,
+    nb::list build_inputs_in,
     std::vector<OptixBuildInput>& build_inputs
     );
+
+//------------------------------------------------------------------------------
+//
+// Access to the memory of any object that supports the Python buffer protocol
+// (bytes, bytearray, array.array, numpy arrays, memoryview, ...).
+//
+// nanobind has no equivalent of pybind11's py::buffer. nb::ndarray is not used
+// because it cannot describe numpy structured dtypes, which are how SBT records
+// are built in Python, and it requires writable arrays by default.
+// The flags are the ones pybind11's py::buffer::request() uses.
+//
+//------------------------------------------------------------------------------
+
+class BufferView
+{
+public:
+    explicit BufferView( nb::handle obj )
+    {
+        if( PyObject_GetBuffer( obj.ptr(), &m_view, PyBUF_STRIDES | PyBUF_FORMAT ) != 0 )
+            throw nb::python_error();
+    }
+
+    ~BufferView() { PyBuffer_Release( &m_view ); }
+
+    BufferView( const BufferView& )            = delete;
+    BufferView& operator=( const BufferView& ) = delete;
+
+    void*      ptr()      const { return m_view.buf; }
+    int        ndim()     const { return m_view.ndim; }
+    Py_ssize_t itemsize() const { return m_view.itemsize; }
+    // Only valid when ndim() >= 1
+    Py_ssize_t shape0()   const { return m_view.shape[0]; }
+
+private:
+    Py_buffer m_view;
+};
+
+// pybind11 converted ints such as 0 and 1, and None, to bool. nanobind's bool accepts
+// only True and False. Parameters that took any of those values use this type, which
+// converts to bool implicitly, see its type caster below.
+struct LooseBool
+{
+    bool value = false;
+    operator bool() const { return value; }
+};
+
+// pybind11 accepted both str and bytes for std::string and char* parameters. nanobind's
+// string caster accepts only str. Text parameters that callers may pass as bytes, such
+// as the PTX returned by NVRTC, use this type, see its type caster below.
+struct StrOrBytes : std::string
+{
+    using std::string::string;
+    using std::string::operator=;
+    StrOrBytes() = default;
+};
+
+// nanobind's const char* caster accepts only str, and never None. Parameters that
+// may be None are taken as std::optional<StrOrBytes> and converted back here.
+inline const char* optionalCStr( const std::optional<StrOrBytes>& s )
+{
+    return s ? s->c_str() : nullptr;
+}
+
 //------------------------------------------------------------------------------
 //
 // Opaque type struct wrappers
@@ -105,7 +176,7 @@ void convertBuildInputs(
 struct DeviceContext
 {
     OptixDeviceContext deviceContext = 0;
-    py::object         logCallbackFunction;
+    nb::object         logCallbackFunction;
 };
 bool operator==( const DeviceContext& a, const DeviceContext& b) { return a.deviceContext == b.deviceContext; }
 
@@ -133,6 +204,12 @@ struct Denoiser
 {
     OptixDenoiser denoiser = 0;
 };
+
+// Placeholder behind optix.TraversableHandle, see the binding in the module body.
+struct TraversableHandle
+{
+    OptixTraversableHandle handle = 0;
+};
 bool operator==( const Denoiser& a, const Denoiser& b) { return a.denoiser== b.denoiser; }
 
 //------------------------------------------------------------------------------
@@ -144,7 +221,7 @@ bool operator==( const Denoiser& a, const Denoiser& b) { return a.denoiser== b.d
 struct DeviceContextOptions
 {
     DeviceContextOptions(
-       py::object log_callback_function,
+       nb::object log_callback_function,
        int32_t    log_callback_level
        IF_OPTIX72( COMMA OptixDeviceContextValidationMode validation_mode )
        )
@@ -162,7 +239,7 @@ struct DeviceContextOptions
 
 
     // Log callback needs additional backing
-    py::object logCallbackFunction;
+    nb::object logCallbackFunction;
     OptixDeviceContextOptions options{};
 };
 
@@ -170,7 +247,7 @@ struct DeviceContextOptions
 struct BuildInputTriangleArray
 {
     BuildInputTriangleArray(
-        const py::list&        vertexBuffers_, // list of CUdeviceptr
+        const nb::list&        vertexBuffers_, // list of CUdeviceptr
         OptixVertexFormat      vertexFormat,
         unsigned int           vertexStrideInBytes,
         CUdeviceptr            indexBuffer,
@@ -178,7 +255,7 @@ struct BuildInputTriangleArray
         OptixIndicesFormat     indexFormat,
         unsigned int           indexStrideInBytes,
         CUdeviceptr            preTransform,
-        const py::list&        flags_, // list of uint32_t
+        const nb::list&        flags_, // list of uint32_t
         unsigned int           numSbtRecords,
         CUdeviceptr            sbtIndexOffsetBuffer,
         unsigned int           sbtIndexOffsetSizeInBytes,
@@ -188,7 +265,7 @@ struct BuildInputTriangleArray
         )
     {
         memset(&build_input, 0, sizeof(OptixBuildInputTriangleArray));
-        vertexBuffers                           = vertexBuffers_.cast<std::vector<CUdeviceptr> >();
+        vertexBuffers                           = nb::cast<std::vector<CUdeviceptr> >(vertexBuffers_);
         build_input.vertexFormat                = vertexFormat;
         build_input.vertexStrideInBytes         = vertexStrideInBytes;
         build_input.indexBuffer                 = indexBuffer;
@@ -196,7 +273,7 @@ struct BuildInputTriangleArray
         build_input.indexFormat                 = indexFormat;
         build_input.indexStrideInBytes          = indexStrideInBytes;
         build_input.preTransform                = preTransform;
-        flags                                   = flags_.cast<std::vector<unsigned int> >();
+        flags                                   = nb::cast<std::vector<unsigned int> >(flags_);
         build_input.numSbtRecords               = numSbtRecords;
         build_input.sbtIndexOffsetBuffer        = sbtIndexOffsetBuffer;
         build_input.sbtIndexOffsetSizeInBytes   = sbtIndexOffsetSizeInBytes;
@@ -227,12 +304,12 @@ struct BuildInputCurveArray
     BuildInputCurveArray(
         OptixPrimitiveType  curveType,
         unsigned int        numPrimitives, 
-        const py::list&     vertexBuffers_,
+        const nb::list&     vertexBuffers_,
         unsigned int        numVertices,
         unsigned int        vertexStrideInBytes,
-        const py::list&     widthBuffers_,
+        const nb::list&     widthBuffers_,
         unsigned int        widthStrideInBytes,
-        const py::list&     normalBuffers_,
+        const nb::list&     normalBuffers_,
         unsigned int        normalStrideInBytes,
         CUdeviceptr         indexBuffer,
         unsigned int        indexStrideInBytes,
@@ -243,12 +320,12 @@ struct BuildInputCurveArray
         memset(&build_input, 0, sizeof(OptixBuildInputCurveArray));
         build_input.curveType              = curveType;
         build_input.numPrimitives          = numPrimitives;
-        vertexBuffers                      = vertexBuffers_.cast<std::vector<CUdeviceptr> >();
+        vertexBuffers                      = nb::cast<std::vector<CUdeviceptr> >(vertexBuffers_);
         build_input.numVertices            = numVertices;
         build_input.vertexStrideInBytes    = vertexStrideInBytes;
-        widthBuffers                       = widthBuffers_.cast<std::vector<CUdeviceptr> >();
+        widthBuffers                       = nb::cast<std::vector<CUdeviceptr> >(widthBuffers_);
         build_input.widthStrideInBytes     = widthStrideInBytes;
-        normalBuffers                      = normalBuffers_.cast<std::vector<CUdeviceptr> >();
+        normalBuffers                      = nb::cast<std::vector<CUdeviceptr> >(normalBuffers_);
         build_input.normalStrideInBytes    = normalStrideInBytes;
         build_input.indexBuffer            = indexBuffer;
         build_input.indexStrideInBytes     = indexStrideInBytes;
@@ -275,10 +352,10 @@ struct BuildInputCurveArray
 struct BuildInputCustomPrimitiveArray
 {
     BuildInputCustomPrimitiveArray(
-        const py::list&     aabbBuffers_,    // list of CUdeviceptr 
+        const nb::list&     aabbBuffers_,    // list of CUdeviceptr 
         unsigned int        numPrimitives,
         unsigned int        strideInBytes,
-        const py::list&     flags_,          // list of uint32_t
+        const nb::list&     flags_,          // list of uint32_t
         unsigned int        numSbtRecords,
         CUdeviceptr         sbtIndexOffsetBuffer,
         unsigned int        sbtIndexOffsetSizeInBytes,
@@ -286,10 +363,10 @@ struct BuildInputCustomPrimitiveArray
         unsigned int        primitiveIndexOffset
         )
     {
-        aabbBuffers                             = aabbBuffers_.cast<std::vector<CUdeviceptr> >();
+        aabbBuffers                             = nb::cast<std::vector<CUdeviceptr> >(aabbBuffers_);
         build_input.numPrimitives               = numPrimitives;
         build_input.strideInBytes               = strideInBytes;
-        flags                                   = flags_.cast<std::vector<unsigned int> >();
+        flags                                   = nb::cast<std::vector<unsigned int> >(flags_);
         build_input.numSbtRecords               = numSbtRecords;
         build_input.sbtIndexOffsetBuffer        = sbtIndexOffsetBuffer;
         build_input.sbtIndexOffsetSizeInBytes   = sbtIndexOffsetSizeInBytes;
@@ -353,7 +430,7 @@ struct BuildInputInstanceArray
 struct Instance
 {
     Instance(
-        const py::list& transform, // 12 floats
+        const nb::list& transform, // 12 floats
         uint32_t        instanceId,
         uint32_t        sbtOffset,
         uint32_t        visibilityMask,
@@ -369,9 +446,9 @@ struct Instance
         setTransform( transform );
     }
 
-    void setTransform( const py::list& val )
+    void setTransform( const nb::list& val )
     {
-        auto transform = val.cast<std::vector<float> >();
+        auto transform = nb::cast<std::vector<float> >(val);
         if( transform.size() != 12 )
             throw std::runtime_error( "Instance ctor: transform array must be length 12" );
         for( int i = 0; i < transform.size(); ++i )
@@ -424,8 +501,8 @@ struct StaticTransform
 {
     StaticTransform(
         OptixTraversableHandle child,
-        const py::list&        transform_,
-        const py::list&        invTransform
+        const nb::list&        transform_,
+        const nb::list&        invTransform
     )
     {
         transform.child = child;
@@ -433,18 +510,18 @@ struct StaticTransform
         setInvTransform( invTransform );
     }
 
-    void setTransform( const py::list& val )
+    void setTransform( const nb::list& val )
     {
-        auto transform_ = val.cast<std::vector<float> >();
+        auto transform_ = nb::cast<std::vector<float> >(val);
         if( transform_.size() != 12 )
             throw std::runtime_error( "Instance ctor: transform array must be length 12" );
         for( int i = 0; i < transform_.size(); ++i )
             transform.transform[i] = transform_[i];
     }
 
-    void setInvTransform( const py::list& val )
+    void setInvTransform( const nb::list& val )
     {
-        auto invTransform = val.cast<std::vector<float> >();
+        auto invTransform = nb::cast<std::vector<float> >(val);
         if( invTransform.size() != 12 )
             throw std::runtime_error( "Instance ctor: invTransform array must be length 12" );
         for( int i = 0; i < invTransform.size(); ++i )
@@ -452,13 +529,10 @@ struct StaticTransform
     }
     
     
-    py::bytes getBytes() const
+    nb::bytes getBytes() const
     {
         const char* transform_chars = reinterpret_cast<const char*>( &transform );
-        return std::string( 
-            transform_chars, 
-            transform_chars+sizeof(OptixStaticTransform)
-            );
+        return nb::bytes( transform_chars, sizeof(OptixStaticTransform) );
     }
 
     OptixStaticTransform transform{};
@@ -470,7 +544,7 @@ struct MatrixMotionTransform
     MatrixMotionTransform(
         OptixTraversableHandle child,
         OptixMotionOptions motionOptions,
-        const py::list&        transform
+        const nb::list&        transform
         )
     {
         mtransform.child         = child;
@@ -479,9 +553,9 @@ struct MatrixMotionTransform
             setTransform( transform );
     }
 
-    void setTransform( const py::list& val )
+    void setTransform( const nb::list& val )
     {
-        auto transform = val.cast<std::vector<float> >();
+        auto transform = nb::cast<std::vector<float> >(val);
         if( transform.size() < 24 )
             throw std::runtime_error( "Transform array must be at least length 24" );
         if( transform.size() % 12 )
@@ -490,7 +564,7 @@ struct MatrixMotionTransform
         extra_transform.assign( transform.begin()+24, transform.end() );
     }
 
-    py::bytes getBytes() const
+    nb::bytes getBytes() const
     {
         // TODO: optimize this
         const char* mtransform_chars = reinterpret_cast<const char*>( &mtransform );
@@ -505,7 +579,7 @@ struct MatrixMotionTransform
             extra_transform_chars, 
             extra_transform_chars + sizeof(float)*extra_transform.size()
             );
-        return std::string( data.begin(), data.end() );
+        return nb::bytes( data.data(), data.size() );
     }
 
     OptixMatrixMotionTransform mtransform{};
@@ -563,7 +637,7 @@ struct PipelineCompileOptions
         int32_t   numPayloadValues,
         int32_t   numAttributeValues,
         uint32_t  exceptionFlags,
-        const char* pipelineLaunchParamsVariableName_
+        const std::optional<StrOrBytes>& pipelineLaunchParamsVariableName_
         IF_OPTIX71( COMMA int32_t  usesPrimitiveTypeFlags )
         )
     {
@@ -577,7 +651,7 @@ struct PipelineCompileOptions
         )
         if( pipelineLaunchParamsVariableName_ )
             pipelineLaunchParamsVariableName =
-                pipelineLaunchParamsVariableName_;
+                *pipelineLaunchParamsVariableName_;
     }
 
     void sync()
@@ -676,7 +750,7 @@ struct ModuleCompileBoundValueEntry
 {
     ModuleCompileBoundValueEntry(
         size_t pipelineParamOffsetInBytes,
-        const py::buffer& boundValue,
+        nb::handle boundValue,
         const std::string& annotation
         )
     {
@@ -702,16 +776,16 @@ struct ModuleCompileBoundValueEntry
     }
 
 
-    void setBoundValue( const py::buffer& val )
+    void setBoundValue( nb::handle val )
     {
-        py::buffer_info binfo = val.request();
-        if( binfo.ndim != 1 )
+        BufferView binfo( val );
+        if( binfo.ndim() != 1 )
             throw std::runtime_error(
                 "Multi-dimensional array passed as value for "
                 "optix.ModuleCompileBoundValueEntry.boundValue" );
 
-        size_t byte_size = binfo.itemsize * binfo.shape[0];
-        const std::byte* bytes = reinterpret_cast<const std::byte*>(binfo.ptr);
+        size_t byte_size = binfo.itemsize() * binfo.shape0();
+        const std::byte* bytes = reinterpret_cast<const std::byte*>(binfo.ptr());
         value.clear();
         std::copy( bytes, bytes+byte_size, std::back_inserter( value ) );
 
@@ -743,15 +817,15 @@ struct ModuleCompileBoundValueEntry
 struct PayloadType
 {
     PayloadType() {}
-    PayloadType( const py::list&  payload_semantics )
+    PayloadType( const nb::list&  payload_semantics )
     {
         setPayloadSemantics( payload_semantics );
     }
 
 
-    void setPayloadSemantics( const py::list& val )
+    void setPayloadSemantics( const nb::list& val )
     {
-        payload_semantics = val.cast<std::vector<uint32_t> >();
+        payload_semantics = nb::cast<std::vector<uint32_t> >(val);
     }
 
 
@@ -866,29 +940,38 @@ struct ProgramGroupDesc
     ProgramGroupDesc(
         uint32_t                  flags,
 
-        const char*               raygenEntryFunctionName,
+        const std::optional<StrOrBytes>&               raygenEntryFunctionName_,
         const pyoptix::Module     raygenModule,
 
-        const char*               missEntryFunctionName,
+        const std::optional<StrOrBytes>&               missEntryFunctionName_,
         const pyoptix::Module     missModule,
 
-        const char*               exceptionEntryFunctionName,
+        const std::optional<StrOrBytes>&               exceptionEntryFunctionName_,
         const pyoptix::Module     exceptionModule,
 
-        const char*               callablesEntryFunctionNameDC,
+        const std::optional<StrOrBytes>&               callablesEntryFunctionNameDC_,
         const pyoptix::Module     callablesModuleDC,
 
-        const char*               callablesEntryFunctionNameCC,
+        const std::optional<StrOrBytes>&               callablesEntryFunctionNameCC_,
         const pyoptix::Module     callablesModuleCC,
 
-        const char*               hitgroupEntryFunctionNameCH,
+        const std::optional<StrOrBytes>&               hitgroupEntryFunctionNameCH_,
         const pyoptix::Module     hitgroupModuleCH,
-        const char*               hitgroupEntryFunctionNameAH,
+        const std::optional<StrOrBytes>&               hitgroupEntryFunctionNameAH_,
         const pyoptix::Module     hitgroupModuleAH,
-        const char*               hitgroupEntryFunctionNameIS,
+        const std::optional<StrOrBytes>&               hitgroupEntryFunctionNameIS_,
         const pyoptix::Module     hitgroupModuleIS
         )
     {
+        const char* raygenEntryFunctionName = optionalCStr( raygenEntryFunctionName_ );
+        const char* missEntryFunctionName = optionalCStr( missEntryFunctionName_ );
+        const char* exceptionEntryFunctionName = optionalCStr( exceptionEntryFunctionName_ );
+        const char* callablesEntryFunctionNameDC = optionalCStr( callablesEntryFunctionNameDC_ );
+        const char* callablesEntryFunctionNameCC = optionalCStr( callablesEntryFunctionNameCC_ );
+        const char* hitgroupEntryFunctionNameCH = optionalCStr( hitgroupEntryFunctionNameCH_ );
+        const char* hitgroupEntryFunctionNameAH = optionalCStr( hitgroupEntryFunctionNameAH_ );
+        const char* hitgroupEntryFunctionNameIS = optionalCStr( hitgroupEntryFunctionNameIS_ );
+
         program_group_desc.flags = flags;
 
         if( raygenEntryFunctionName )
@@ -991,7 +1074,7 @@ constexpr size_t LOG_BUFFER_MAX_SIZE = 2048u;
 
 void context_log_cb( unsigned int level, const char* tag, const char* message, void* cbdata  )
 {
-    py::object cb = py::reinterpret_borrow<py::object>(
+    nb::object cb = nb::borrow<nb::object>(
         reinterpret_cast<PyObject*>( cbdata )
         );
     cb( level, tag, message );
@@ -999,7 +1082,7 @@ void context_log_cb( unsigned int level, const char* tag, const char* message, v
 
 
 void convertBuildInputs(
-        py::list build_inputs_in,
+        nb::list build_inputs_in,
         std::vector<OptixBuildInput>& build_inputs
         )
 {
@@ -1007,35 +1090,35 @@ void convertBuildInputs(
     int32_t idx = 0;
     for( auto list_elem : build_inputs_in )
     {
-        if( py::isinstance<pyoptix::BuildInputTriangleArray>( list_elem ) )
+        if( nb::isinstance<pyoptix::BuildInputTriangleArray>( list_elem ) )
         {
-            pyoptix::BuildInputTriangleArray& tri_array= list_elem.cast<pyoptix::BuildInputTriangleArray&>();
+            pyoptix::BuildInputTriangleArray& tri_array= nb::cast<pyoptix::BuildInputTriangleArray&>(list_elem);
             tri_array.sync();
             build_inputs[idx].type          = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
             build_inputs[idx].triangleArray = tri_array.build_input;
         }
 #if OPTIX_VERSION >= 70100	
-        else if( py::isinstance<pyoptix::BuildInputCurveArray>( list_elem ) )
+        else if( nb::isinstance<pyoptix::BuildInputCurveArray>( list_elem ) )
         {
-            pyoptix::BuildInputCurveArray& curve_array= list_elem.cast<pyoptix::BuildInputCurveArray&>();
+            pyoptix::BuildInputCurveArray& curve_array= nb::cast<pyoptix::BuildInputCurveArray&>(list_elem);
             curve_array.sync();
             build_inputs[idx].type          = OPTIX_BUILD_INPUT_TYPE_CURVES;
             build_inputs[idx].curveArray    = curve_array.build_input;
         }
 #endif
-        else if( py::isinstance<pyoptix::BuildInputCustomPrimitiveArray>( list_elem ) )
+        else if( nb::isinstance<pyoptix::BuildInputCustomPrimitiveArray>( list_elem ) )
         {
             pyoptix::BuildInputCustomPrimitiveArray& cp_array = 
-                list_elem.cast<pyoptix::BuildInputCustomPrimitiveArray&>();
+                nb::cast<pyoptix::BuildInputCustomPrimitiveArray&>(list_elem);
 
             cp_array.sync();
             build_inputs[idx].type                 = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
             build_inputs[idx].customPrimitiveArray = cp_array.build_input;
         }
-        else if( py::isinstance<pyoptix::BuildInputInstanceArray>( list_elem ) )
+        else if( nb::isinstance<pyoptix::BuildInputInstanceArray>( list_elem ) )
         {
             pyoptix::BuildInputInstanceArray& inst_array = 
-                list_elem.cast<pyoptix::BuildInputInstanceArray&>();
+                nb::cast<pyoptix::BuildInputInstanceArray&>(list_elem);
             build_inputs[idx].type          = inst_array.build_type; 
             build_inputs[idx].instanceArray = inst_array.build_input;
         }
@@ -1052,12 +1135,12 @@ void convertBuildInputs(
 }
 
 template <typename T>
-py::bytes makeBytes( const std::vector<T>& v )
+nb::bytes makeBytes( const std::vector<T>& v )
 {
 
     const char* c = reinterpret_cast<const char*>( v.data() );
     const size_t c_size = v.size()*sizeof(T);
-    return py::bytes( c, c_size );
+    return nb::bytes( c, c_size );
 }
 
 
@@ -1072,13 +1155,13 @@ void init()
     PYOPTIX_CHECK( optixInit() );
 }
 
-py::tuple version()
+nb::tuple version()
 {
     unsigned int major = OPTIX_VERSION / 10000;
     unsigned int minor = (OPTIX_VERSION % 10000) / 100;
     unsigned int micro = OPTIX_VERSION % 100;
 
-    return py::make_tuple( major, minor, micro);
+    return nb::make_tuple( major, minor, micro);
 }
 
 const char* getErrorName(
@@ -1124,7 +1207,7 @@ void deviceContextDestroy(
     );
 }
 
-py::object deviceContextGetProperty(
+nb::object deviceContextGetProperty(
        pyoptix::DeviceContext context,
        OptixDeviceProperty property
     )
@@ -1150,7 +1233,7 @@ py::object deviceContextGetProperty(
                     sizeof( uint32_t )
                 )
             );
-            return py::int_( value );
+            return nb::int_( value );
         }
         default:
         {
@@ -1164,7 +1247,7 @@ py::object deviceContextGetProperty(
 
 void deviceContextSetLogCallback(
        pyoptix::DeviceContext context,
-       py::object             callbackFunction,
+       nb::object             callbackFunction,
        uint32_t               callbackLevel
     )
 {
@@ -1202,13 +1285,13 @@ void deviceContextSetCacheEnabled(
 
 void deviceContextSetCacheLocation(
        pyoptix::DeviceContext context,
-       const char* location
+       const StrOrBytes& location
     )
 {
     PYOPTIX_CHECK(
         optixDeviceContextSetCacheLocation(
             context.deviceContext,
-            location
+            location.c_str()
         )
     );
 }
@@ -1228,7 +1311,7 @@ void deviceContextSetCacheDatabaseSizes(
     );
 }
 
-py::bool_ deviceContextGetCacheEnabled(
+nb::bool_ deviceContextGetCacheEnabled(
        pyoptix::DeviceContext context
     )
 {
@@ -1240,10 +1323,10 @@ py::bool_ deviceContextGetCacheEnabled(
         )
     );
 
-    return py::bool_( enabled );
+    return nb::bool_( enabled );
 }
 
-py::str deviceContextGetCacheLocation(
+nb::str deviceContextGetCacheLocation(
        pyoptix::DeviceContext context
     )
 {
@@ -1256,10 +1339,10 @@ py::str deviceContextGetCacheLocation(
             locationSize
         )
     );
-    return py::str( location );
+    return nb::str( location );
 }
 
-py::tuple deviceContextGetCacheDatabaseSizes(
+nb::tuple deviceContextGetCacheDatabaseSizes(
        pyoptix::DeviceContext context
     )
 {
@@ -1272,7 +1355,7 @@ py::tuple deviceContextGetCacheDatabaseSizes(
             &highWaterMark
         )
     );
-    return py::make_tuple( lowWaterMark, highWaterMark );
+    return nb::make_tuple( lowWaterMark, highWaterMark );
 }
 
 
@@ -1281,14 +1364,14 @@ pyoptix::Pipeline pipelineCreate(
        pyoptix::DeviceContext                 context,
        const pyoptix::PipelineCompileOptions& pipelineCompileOptions,
        const pyoptix::PipelineLinkOptions&    pipelineLinkOptions,
-       const py::list&                        programGroups,
-       std::string&                           logString
+       const nb::list&                        programGroups,
+       StrOrBytes&                            logString
     )
 {
     std::vector<OptixProgramGroup> pgs;
     for( const auto list_elem : programGroups )
     {
-        pyoptix::ProgramGroup pygroup = list_elem.cast<pyoptix::ProgramGroup>();
+        pyoptix::ProgramGroup pygroup = nb::cast<pyoptix::ProgramGroup>(list_elem);
         pgs.push_back( pygroup.programGroup );
     }
 
@@ -1345,11 +1428,11 @@ void pipelineSetStackSize(
 }
 
 
-py::tuple moduleCreate(
+nb::tuple moduleCreate(
    const pyoptix::DeviceContext&          context,
          pyoptix::ModuleCompileOptions&   moduleCompileOptions,
          pyoptix::PipelineCompileOptions& pipelineCompileOptions,
-   const std::string&                     PTX
+   const StrOrBytes&                       PTX
        )
 {
     size_t log_buf_size = LOG_BUFFER_MAX_SIZE;
@@ -1387,7 +1470,7 @@ py::tuple moduleCreate(
         )
     );
 #endif
-    return py::make_tuple( module, py::str(log_buf) );
+    return nb::make_tuple( module, nb::str(log_buf) );
 }
 
 
@@ -1447,9 +1530,9 @@ pyoptix::StackSizes programGroupGetStackSize(
     return sizes;
 }
 
-py::tuple programGroupCreate(
+nb::tuple programGroupCreate(
        pyoptix::DeviceContext context,
-       const py::list&        programDescriptions
+       const nb::list&        programDescriptions
        IF_OPTIX74( COMMA std::optional<pyoptix::ProgramGroupOptions> options )
     )
 {
@@ -1460,7 +1543,7 @@ py::tuple programGroupCreate(
     std::vector<OptixProgramGroupDesc> program_groups_descs;
     for( auto list_elem : programDescriptions )
     {
-        pyoptix::ProgramGroupDesc& pydesc = list_elem.cast<pyoptix::ProgramGroupDesc&>();
+        pyoptix::ProgramGroupDesc& pydesc = nb::cast<pyoptix::ProgramGroupDesc&>(list_elem);
 
         switch( pydesc.program_group_desc.kind )
         {
@@ -1534,11 +1617,11 @@ py::tuple programGroupCreate(
         )
     );
 
-    py::list pygroups;
+    nb::list pygroups;
     for( auto& group : program_groups )
         pygroups.append( pyoptix::ProgramGroup{ group } );
 
-    return py::make_tuple( pygroups, py::str(log_buf) );
+    return nb::make_tuple( pygroups, nb::str(log_buf) );
 }
 
 void programGroupDestroy(
@@ -1579,21 +1662,21 @@ void launch(
 
 void sbtRecordPackHeader(
        pyoptix::ProgramGroup programGroup,
-       py::buffer sbtRecord
+       nb::handle sbtRecord
     )
 {
-    py::buffer_info binfo = sbtRecord.request();
+    BufferView binfo( sbtRecord );
     // TODO: sanity check buffer
 
     PYOPTIX_CHECK(
         optixSbtRecordPackHeader(
             programGroup.programGroup,
-            binfo.ptr
+            binfo.ptr()
         )
     );
 }
 
-py::bytes sbtRecordGetHeader(
+nb::bytes sbtRecordGetHeader(
        pyoptix::ProgramGroup programGroup
     )
 {
@@ -1609,8 +1692,8 @@ py::bytes sbtRecordGetHeader(
 
 OptixAccelBufferSizes accelComputeMemoryUsage(
        pyoptix::DeviceContext   context,
-       const py::list&          accelOptions, 
-       const py::list&          buildInputs    
+       const nb::list&          accelOptions, 
+       const nb::list&          buildInputs    
     )
 {
     const uint32_t num_inputs = buildInputs.size();
@@ -1619,7 +1702,7 @@ OptixAccelBufferSizes accelComputeMemoryUsage(
             "Context.accelComputeMemoryUsage called with mismatched number "
             "of accel options and build inputs"
             );
-    auto accel_options = accelOptions.cast<std::vector<OptixAccelBuildOptions> >();
+    auto accel_options = nb::cast<std::vector<OptixAccelBuildOptions> >(accelOptions);
 
     std::vector<OptixBuildInput> build_inputs;
     convertBuildInputs( buildInputs, build_inputs );
@@ -1640,13 +1723,13 @@ OptixAccelBufferSizes accelComputeMemoryUsage(
 OptixTraversableHandle accelBuild(
        pyoptix::DeviceContext        context,
        uintptr_t                     stream,
-       const py::list&               accelOptions, //AccelBuildOptions
-       const py::list&               buildInputs,  // 
+       const nb::list&               accelOptions, //AccelBuildOptions
+       const nb::list&               buildInputs,  // 
        CUdeviceptr                   tempBuffer,
        size_t                        tempBufferSizeInBytes,
        CUdeviceptr                   outputBuffer,
        size_t                        outputBufferSizeInBytes,
-       const py::list&               emittedProperties // AccelEmitDesc
+       const nb::list&               emittedProperties // AccelEmitDesc
     )
 {
     const uint32_t num_inputs = buildInputs.size();
@@ -1655,13 +1738,13 @@ OptixTraversableHandle accelBuild(
             "Context.accelComputeMemoryUsage called with mismatched number "
             "of accel options and build inputs"
             );
-    auto accel_options = accelOptions.cast<std::vector<OptixAccelBuildOptions> >();
+    auto accel_options = nb::cast<std::vector<OptixAccelBuildOptions> >(accelOptions);
 
     std::vector<OptixBuildInput> build_inputs;
     convertBuildInputs( buildInputs, build_inputs );
 
     const uint32_t num_properties           = emittedProperties.size();
-    const auto     emitted_properties_temp  = emittedProperties.cast<std::vector<pyoptix::AccelEmitDesc> >();
+    const auto     emitted_properties_temp  = nb::cast<std::vector<pyoptix::AccelEmitDesc> >(emittedProperties);
     std::vector<OptixAccelEmitDesc> emitted_properties;
     for( auto desc : emitted_properties_temp )
         emitted_properties.push_back( desc.desc );
@@ -1710,7 +1793,7 @@ RELOCATION_INFO accelGetRelocationInfo(
     return info;
 }
 
-py::bool_ accelCheckRelocationCompatibility(
+nb::bool_ accelCheckRelocationCompatibility(
         pyoptix::DeviceContext context,
         const RELOCATION_INFO* info
     )
@@ -1733,7 +1816,7 @@ py::bool_ accelCheckRelocationCompatibility(
         )
     );
 #endif
-    return py::bool_( compatible );
+    return nb::bool_( compatible );
 }
 
 #if OPTIX_VERSION < 70600
@@ -2062,7 +2145,7 @@ void denoiserInvokeTiled(
     CUdeviceptr                    denoiserState,
     size_t                         denoiserStateSizeInBytes,
     const OptixDenoiserGuideLayer* guideLayer,
-    const py::list&                layers,  
+    const nb::list&                layers,  
     CUdeviceptr                    scratch,
     size_t                         scratchSizeInBytes,
     unsigned int                   overlapWindowSizeInPixels,
@@ -2070,7 +2153,7 @@ void denoiserInvokeTiled(
     unsigned int                   tileHeight 
     )
 {
-    auto layers_vec = layers.cast<std::vector<OptixDenoiserLayer> >();
+    auto layers_vec = nb::cast<std::vector<OptixDenoiserLayer> >(layers);
     PYOPTIX_CHECK(
         optixUtilDenoiserInvokeTiled(
             denoiser.denoiser,
@@ -2113,7 +2196,7 @@ void accumulateStackSizes(
     
 }
 
-py::tuple computeStackSizes(
+nb::tuple computeStackSizes(
         const pyoptix::StackSizes& stackSizes,
         unsigned int           maxTraceDepth,
         unsigned int           maxCCDepth,
@@ -2136,14 +2219,14 @@ py::tuple computeStackSizes(
             )
         );
 
-    return py::make_tuple(
+    return nb::make_tuple(
         directCallableStackSizeFromTraversal,
         directCallableStackSizeFromState,
         continuationStackSize 
         );
 }
 
-py::tuple computeStackSizesDCSplit(
+nb::tuple computeStackSizesDCSplit(
         const pyoptix::StackSizes& stackSizes,
         unsigned int           dssDCFromTraversal,
         unsigned int           dssDCFromState,
@@ -2172,7 +2255,7 @@ py::tuple computeStackSizesDCSplit(
             )
         );
 
-    return py::make_tuple(
+    return nb::make_tuple(
         directCallableStackSizeFromTraversal,
         directCallableStackSizeFromState,
         continuationStackSize
@@ -2180,7 +2263,7 @@ py::tuple computeStackSizesDCSplit(
 }
 
 
-py::tuple computeStackSizesCssCCTree(
+nb::tuple computeStackSizesCssCCTree(
         const pyoptix::StackSizes& stackSizes,
         unsigned int           cssCCTree,
         unsigned int           maxTraceDepth,
@@ -2203,7 +2286,7 @@ py::tuple computeStackSizesCssCCTree(
             )
         );
 
-    return py::make_tuple(
+    return nb::make_tuple(
         directCallableStackSizeFromTraversal,
         directCallableStackSizeFromState,
         continuationStackSize
@@ -2211,12 +2294,12 @@ py::tuple computeStackSizesCssCCTree(
 }
 
 
-py::tuple computeStackSizesSimplePathTracer(
+nb::tuple computeStackSizesSimplePathTracer(
         pyoptix::ProgramGroup        programGroupRG,
         pyoptix::ProgramGroup        programGroupMS1,
-        py::list                     programGroupCH1,
+        nb::list                     programGroupCH1,
         pyoptix::ProgramGroup        programGroupMS2,
-        py::list                     programGroupCH2 
+        nb::list                     programGroupCH2 
         IF_OPTIX77( COMMA pyoptix::Pipeline pipeline )
         )
 {
@@ -2224,8 +2307,8 @@ py::tuple computeStackSizesSimplePathTracer(
     unsigned int directCallableStackSizeFromState;
     unsigned int continuationStackSize;
 
-    auto ch1_py = programGroupCH1.cast<std::vector<pyoptix::ProgramGroup> >();
-    auto ch2_py = programGroupCH2.cast<std::vector<pyoptix::ProgramGroup> >();
+    auto ch1_py = nb::cast<std::vector<pyoptix::ProgramGroup> >(programGroupCH1);
+    auto ch2_py = nb::cast<std::vector<pyoptix::ProgramGroup> >(programGroupCH2);
     std::vector<OptixProgramGroup> ch1;
     std::vector<OptixProgramGroup> ch2;
     for( auto& pypg : ch1_py )
@@ -2249,7 +2332,7 @@ py::tuple computeStackSizesSimplePathTracer(
             )
         );
 
-    return py::make_tuple(
+    return nb::make_tuple(
         directCallableStackSizeFromTraversal,
         directCallableStackSizeFromState,
         continuationStackSize
@@ -2266,38 +2349,38 @@ py::tuple computeStackSizesSimplePathTracer(
 //
 //------------------------------------------------------------------------------
 
-py::bytes getDeviceRepresentation( py::object obj )
+nb::bytes getDeviceRepresentation( nb::object obj )
 {
-    if( py::isinstance<pyoptix::MatrixMotionTransform>( obj ) )
+    if( nb::isinstance<pyoptix::MatrixMotionTransform>( obj ) )
     {
-        const pyoptix::MatrixMotionTransform& xform = obj.cast<pyoptix::MatrixMotionTransform>();
+        const pyoptix::MatrixMotionTransform& xform = nb::cast<pyoptix::MatrixMotionTransform>(obj);
         return xform.getBytes(); 
     }
     /*
-    else if( py::isinstance<pyoptix::SRTMotionTransform>( obj ) )
+    else if( nb::isinstance<pyoptix::SRTMotionTransform>( obj ) )
     {
     }
     */
-    else if( py::isinstance<pyoptix::StaticTransform>( obj ) )
+    else if( nb::isinstance<pyoptix::StaticTransform>( obj ) )
     {
     }
-    else if( py::isinstance<py::list>( obj ) )
+    else if( nb::isinstance<nb::list>( obj ) )
     {
-        const py::list& obj_list = obj.cast<py::list>();
+        const nb::list& obj_list = nb::cast<nb::list>(obj);
         if( obj_list.size() == 0 )
             throw std::runtime_error( "Invalid input: Empty list" );
 
         auto first_elem = obj_list[0];
-        if( py::isinstance<pyoptix::Instance>( first_elem ) )
+        if( nb::isinstance<pyoptix::Instance>( first_elem ) )
         {
             std::vector<OptixInstance> instances;
             instances.reserve( obj_list.size() );
             for( auto list_elem : obj_list )
             {
-                if( !py::isinstance<pyoptix::Instance>( list_elem ) )
+                if( !nb::isinstance<pyoptix::Instance>( list_elem ) )
                     throw std::runtime_error( "Input list contains mixed object types" );
 
-                auto instance = list_elem.cast<pyoptix::Instance>();
+                auto instance = nb::cast<pyoptix::Instance>(list_elem);
                 instances.push_back( instance.instance );
             }
             return makeBytes( instances );
@@ -2307,7 +2390,7 @@ py::bytes getDeviceRepresentation( py::object obj )
             throw std::runtime_error( "Input list contains unsupported object type" );
         }
     }
-    return py::bytes( "" );
+    return nb::bytes( "" );
 
 }
 
@@ -2315,7 +2398,88 @@ py::bytes getDeviceRepresentation( py::object obj )
 } // end namespace pyoptix
 
 
-PYBIND11_MODULE( _optix, m )
+namespace nanobind { namespace detail {
+
+// Accepts what pybind11's bool caster accepted: True and False, None (as False), and
+// numbers.
+template <> struct type_caster<pyoptix::LooseBool>
+{
+    NB_TYPE_CASTER( pyoptix::LooseBool, const_name( "bool" ) )
+
+    bool from_python( handle src, uint32_t, cleanup_list* ) noexcept
+    {
+        if( src.is_none() )
+        {
+            value.value = false;
+            return true;
+        }
+        if( !PyBool_Check( src.ptr() ) && !PyNumber_Check( src.ptr() ) )
+            return false;
+
+        const int truth = PyObject_IsTrue( src.ptr() );
+        if( truth < 0 )
+        {
+            PyErr_Clear();
+            return false;
+        }
+        value.value = truth != 0;
+        return true;
+    }
+
+    static handle from_cpp( const pyoptix::LooseBool& src, rv_policy, cleanup_list* ) noexcept
+    {
+        return src.value ? true_ref() : false_ref();
+    }
+};
+
+// Accepts str (as UTF-8) and bytes (the raw bytes), like pybind11's std::string caster.
+template <> struct type_caster<pyoptix::StrOrBytes>
+{
+    NB_TYPE_CASTER( pyoptix::StrOrBytes, const_name( "str | bytes" ) )
+
+    bool from_python( handle src, uint32_t, cleanup_list* ) noexcept
+    {
+        const char* data = nullptr;
+        Py_ssize_t  size = 0;
+
+        if( PyBytes_Check( src.ptr() ) )
+        {
+            char* bytes = nullptr;
+            if( PyBytes_AsStringAndSize( src.ptr(), &bytes, &size ) != 0 )
+            {
+                PyErr_Clear();
+                return false;
+            }
+            data = bytes;
+        }
+        else if( PyUnicode_Check( src.ptr() ) )
+        {
+            data = PyUnicode_AsUTF8AndSize( src.ptr(), &size );
+            if( !data )
+            {
+                PyErr_Clear();
+                return false;
+            }
+        }
+        else
+        {
+            return false;
+        }
+
+        value.assign( data, static_cast<size_t>( size ) );
+        return true;
+    }
+
+    static handle from_cpp( const pyoptix::StrOrBytes& src, rv_policy, cleanup_list* ) noexcept
+    {
+        return PyUnicode_FromStringAndSize( src.data(), static_cast<Py_ssize_t>( src.size() ) );
+    }
+};
+
+} } // end namespace nanobind::detail
+
+
+NB_MODULE( _optix, m )
 {
     m.doc() = R"pbdoc(
         OptiX API
@@ -2382,7 +2546,7 @@ PYBIND11_MODULE( _optix, m )
     //
     //--------------------------------------------------------------------------
 
-    py::enum_<OptixResult>(m, "Result", py::arithmetic())
+    nb::enum_<OptixResult>(m, "Result", nb::is_arithmetic())
         .value( "SUCCESS", OPTIX_SUCCESS )
         .value( "ERROR_INVALID_VALUE", OPTIX_ERROR_INVALID_VALUE )
         .value( "ERROR_HOST_OUT_OF_MEMORY", OPTIX_ERROR_HOST_OUT_OF_MEMORY )
@@ -2433,7 +2597,7 @@ PYBIND11_MODULE( _optix, m )
         .value( "ERROR_UNKNOWN", OPTIX_ERROR_UNKNOWN )
         .export_values();
 
-    py::enum_<OptixDeviceProperty>(m, "DeviceProperty", py::arithmetic())
+    nb::enum_<OptixDeviceProperty>(m, "DeviceProperty", nb::is_arithmetic())
         .value( "DEVICE_PROPERTY_LIMIT_MAX_TRACE_DEPTH", OPTIX_DEVICE_PROPERTY_LIMIT_MAX_TRACE_DEPTH )
         .value( "DEVICE_PROPERTY_LIMIT_MAX_TRAVERSABLE_GRAPH_DEPTH", OPTIX_DEVICE_PROPERTY_LIMIT_MAX_TRAVERSABLE_GRAPH_DEPTH )
         .value( "DEVICE_PROPERTY_LIMIT_MAX_PRIMITIVES_PER_GAS", OPTIX_DEVICE_PROPERTY_LIMIT_MAX_PRIMITIVES_PER_GAS )
@@ -2446,24 +2610,24 @@ PYBIND11_MODULE( _optix, m )
         .export_values();
 
 #if OPTIX_VERSION >= 70200
-    py::enum_<OptixDeviceContextValidationMode>(m, "DeviceContextValidationMode", py::arithmetic())
+    nb::enum_<OptixDeviceContextValidationMode>(m, "DeviceContextValidationMode", nb::is_arithmetic())
         .value( "DEVICE_CONTEXT_VALIDATION_MODE_OFF", OPTIX_DEVICE_CONTEXT_VALIDATION_MODE_OFF )
         .value( "DEVICE_CONTEXT_VALIDATION_MODE_ALL", OPTIX_DEVICE_CONTEXT_VALIDATION_MODE_ALL )
         .export_values();
 #endif
 
-    py::enum_<OptixGeometryFlags>(m, "GeometryFlags", py::arithmetic())
+    nb::enum_<OptixGeometryFlags>(m, "GeometryFlags", nb::is_arithmetic())
         .value( "GEOMETRY_FLAG_NONE", OPTIX_GEOMETRY_FLAG_NONE )
         .value( "GEOMETRY_FLAG_DISABLE_ANYHIT", OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT )
         .value( "GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL", OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL )
         .export_values();
 
-    py::enum_<OptixHitKind>(m, "HitKind", py::arithmetic())
+    nb::enum_<OptixHitKind>(m, "HitKind", nb::is_arithmetic())
         .value( "HIT_KIND_TRIANGLE_FRONT_FACE", OPTIX_HIT_KIND_TRIANGLE_FRONT_FACE )
         .value( "HIT_KIND_TRIANGLE_BACK_FACE", OPTIX_HIT_KIND_TRIANGLE_BACK_FACE )
         .export_values();
 
-    py::enum_<OptixIndicesFormat>(m, "IndicesFormat", py::arithmetic())
+    nb::enum_<OptixIndicesFormat>(m, "IndicesFormat", nb::is_arithmetic())
         IF_OPTIX71(
         .value( "INDICES_FORMAT_NONE", OPTIX_INDICES_FORMAT_NONE )
         )
@@ -2471,7 +2635,7 @@ PYBIND11_MODULE( _optix, m )
         .value( "INDICES_FORMAT_UNSIGNED_INT3", OPTIX_INDICES_FORMAT_UNSIGNED_INT3 )
         .export_values();
 
-    py::enum_<OptixVertexFormat>(m, "VertexFormat", py::arithmetic())
+    nb::enum_<OptixVertexFormat>(m, "VertexFormat", nb::is_arithmetic())
         IF_OPTIX71(
         .value( "VERTEX_FORMAT_NONE", OPTIX_VERTEX_FORMAT_NONE )
         )
@@ -2484,12 +2648,12 @@ PYBIND11_MODULE( _optix, m )
         .export_values();
 
 #if OPTIX_VERSION >= 70100
-    py::enum_<OptixTransformFormat>(m, "TransformFormat", py::arithmetic())
+    nb::enum_<OptixTransformFormat>(m, "TransformFormat", nb::is_arithmetic())
         .value( "TRANSFORM_FORMAT_NONE", OPTIX_TRANSFORM_FORMAT_NONE )
         .value( "TRANSFORM_FORMAT_MATRIX_FLOAT12", OPTIX_TRANSFORM_FORMAT_MATRIX_FLOAT12 )
         .export_values();
 
-    py::enum_<OptixPrimitiveType>(m, "PrimitiveType", py::arithmetic())
+    nb::enum_<OptixPrimitiveType>(m, "PrimitiveType", nb::is_arithmetic())
         .value( "PRIMITIVE_TYPE_CUSTOM", OPTIX_PRIMITIVE_TYPE_CUSTOM )
         .value( "PRIMITIVE_TYPE_ROUND_QUADRATIC_BSPLINE", OPTIX_PRIMITIVE_TYPE_ROUND_QUADRATIC_BSPLINE )
         .value( "PRIMITIVE_TYPE_ROUND_CUBIC_BSPLINE", OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BSPLINE )
@@ -2497,7 +2661,7 @@ PYBIND11_MODULE( _optix, m )
         .value( "PRIMITIVE_TYPE_TRIANGLE", OPTIX_PRIMITIVE_TYPE_TRIANGLE )
         .export_values();
 
-    py::enum_<OptixPrimitiveTypeFlags>(m, "PmitiveTypeFlags", py::arithmetic() )
+    nb::enum_<OptixPrimitiveTypeFlags>(m, "PmitiveTypeFlags", nb::is_arithmetic() )
         .value( "PRIMITIVE_TYPE_FLAGS_CUSTOM", OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM )
         .value( "PRIMITIVE_TYPE_FLAGS_ROUND_QUADRATIC_BSPLINE", OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_QUADRATIC_BSPLINE )
         .value( "PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BSPLINE", OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BSPLINE )
@@ -2506,7 +2670,7 @@ PYBIND11_MODULE( _optix, m )
         .export_values();
 #endif
 
-    py::enum_<OptixBuildInputType>(m, "BuildInputType", py::arithmetic())
+    nb::enum_<OptixBuildInputType>(m, "BuildInputType", nb::is_arithmetic())
         .value( "BUILD_INPUT_TYPE_TRIANGLES", OPTIX_BUILD_INPUT_TYPE_TRIANGLES )
         .value( "BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES", OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES )
         .value( "BUILD_INPUT_TYPE_INSTANCES", OPTIX_BUILD_INPUT_TYPE_INSTANCES )
@@ -2516,7 +2680,7 @@ PYBIND11_MODULE( _optix, m )
         )
         .export_values();
 
-    py::enum_<OptixInstanceFlags>(m, "InstanceFlags", py::arithmetic())
+    nb::enum_<OptixInstanceFlags>(m, "InstanceFlags", nb::is_arithmetic())
         .value( "INSTANCE_FLAG_NONE", OPTIX_INSTANCE_FLAG_NONE )
         .value( "INSTANCE_FLAG_DISABLE_TRIANGLE_FACE_CULLING", OPTIX_INSTANCE_FLAG_DISABLE_TRIANGLE_FACE_CULLING )
         .value( "INSTANCE_FLAG_FLIP_TRIANGLE_FACING", OPTIX_INSTANCE_FLAG_FLIP_TRIANGLE_FACING )
@@ -2527,7 +2691,7 @@ PYBIND11_MODULE( _optix, m )
 #endif
         .export_values();
 
-    py::enum_<OptixBuildFlags>(m, "BuildFlags", py::arithmetic())
+    nb::enum_<OptixBuildFlags>(m, "BuildFlags", nb::is_arithmetic())
         .value( "BUILD_FLAG_NONE", OPTIX_BUILD_FLAG_NONE )
         .value( "BUILD_FLAG_ALLOW_UPDATE", OPTIX_BUILD_FLAG_ALLOW_UPDATE )
         .value( "BUILD_FLAG_ALLOW_COMPACTION", OPTIX_BUILD_FLAG_ALLOW_COMPACTION )
@@ -2536,29 +2700,29 @@ PYBIND11_MODULE( _optix, m )
         .value( "BUILD_FLAG_ALLOW_RANDOM_VERTEX_ACCESS", OPTIX_BUILD_FLAG_ALLOW_RANDOM_VERTEX_ACCESS )
         .export_values();
 
-    py::enum_<OptixBuildOperation>(m, "BuildOperation", py::arithmetic())
+    nb::enum_<OptixBuildOperation>(m, "BuildOperation", nb::is_arithmetic())
         .value( "BUILD_OPERATION_BUILD", OPTIX_BUILD_OPERATION_BUILD )
         .value( "BUILD_OPERATION_UPDATE", OPTIX_BUILD_OPERATION_UPDATE )
         .export_values();
 
-    py::enum_<OptixMotionFlags>(m, "MotionFlags", py::arithmetic())
+    nb::enum_<OptixMotionFlags>(m, "MotionFlags", nb::is_arithmetic())
         .value( "MOTION_FLAG_NONE", OPTIX_MOTION_FLAG_NONE )
         .value( "MOTION_FLAG_START_VANISH", OPTIX_MOTION_FLAG_START_VANISH )
         .value( "MOTION_FLAG_END_VANISH", OPTIX_MOTION_FLAG_END_VANISH )
         .export_values();
 
-    py::enum_<OptixAccelPropertyType>(m, "AccelPropertyType", py::arithmetic())
+    nb::enum_<OptixAccelPropertyType>(m, "AccelPropertyType", nb::is_arithmetic())
         .value( "PROPERTY_TYPE_COMPACTED_SIZE", OPTIX_PROPERTY_TYPE_COMPACTED_SIZE )
         .value( "PROPERTY_TYPE_AABBS", OPTIX_PROPERTY_TYPE_AABBS )
         .export_values();
 
-    py::enum_<OptixTraversableType>(m, "TraversableType", py::arithmetic())
+    nb::enum_<OptixTraversableType>(m, "TraversableType", nb::is_arithmetic())
         .value( "TRAVERSABLE_TYPE_STATIC_TRANSFORM", OPTIX_TRAVERSABLE_TYPE_STATIC_TRANSFORM )
         .value( "TRAVERSABLE_TYPE_MATRIX_MOTION_TRANSFORM", OPTIX_TRAVERSABLE_TYPE_MATRIX_MOTION_TRANSFORM )
         .value( "TRAVERSABLE_TYPE_SRT_MOTION_TRANSFORM", OPTIX_TRAVERSABLE_TYPE_SRT_MOTION_TRANSFORM )
         .export_values();
 
-    py::enum_<OptixPixelFormat>(m, "PixelFormat", py::arithmetic())
+    nb::enum_<OptixPixelFormat>(m, "PixelFormat", nb::is_arithmetic())
         .value( "PIXEL_FORMAT_HALF3", OPTIX_PIXEL_FORMAT_HALF3 )
         .value( "PIXEL_FORMAT_HALF4", OPTIX_PIXEL_FORMAT_HALF4 )
         .value( "PIXEL_FORMAT_FLOAT3", OPTIX_PIXEL_FORMAT_FLOAT3 )
@@ -2567,7 +2731,7 @@ PYBIND11_MODULE( _optix, m )
         .value( "PIXEL_FORMAT_UCHAR4", OPTIX_PIXEL_FORMAT_UCHAR4 )
         .export_values();
 
-    py::enum_<OptixDenoiserModelKind>(m, "DenoiserModelKind", py::arithmetic())
+    nb::enum_<OptixDenoiserModelKind>(m, "DenoiserModelKind", nb::is_arithmetic())
 #if OPTIX_VERSION < 70300
         .value( "DENOISER_MODEL_KIND_USER", OPTIX_DENOISER_MODEL_KIND_USER )
 #endif
@@ -2578,7 +2742,7 @@ PYBIND11_MODULE( _optix, m )
         IF_OPTIX74( .value( "DENOISER_MODEL_KIND_TEMPORAL_AOV", OPTIX_DENOISER_MODEL_KIND_AOV ) )
         .export_values();
 
-    py::enum_<OptixRayFlags>(m, "RayFlags", py::arithmetic())
+    nb::enum_<OptixRayFlags>(m, "RayFlags", nb::is_arithmetic())
         .value( "RAY_FLAG_NONE", OPTIX_RAY_FLAG_NONE )
         .value( "RAY_FLAG_DISABLE_ANYHIT", OPTIX_RAY_FLAG_DISABLE_ANYHIT )
         .value( "RAY_FLAG_ENFORCE_ANYHIT", OPTIX_RAY_FLAG_ENFORCE_ANYHIT )
@@ -2590,7 +2754,7 @@ PYBIND11_MODULE( _optix, m )
         .value( "RAY_FLAG_CULL_ENFORCED_ANYHIT", OPTIX_RAY_FLAG_CULL_ENFORCED_ANYHIT )
         .export_values();
 
-    py::enum_<OptixTransformType>(m, "TransformType", py::arithmetic())
+    nb::enum_<OptixTransformType>(m, "TransformType", nb::is_arithmetic())
         .value( "TRANSFORM_TYPE_NONE", OPTIX_TRANSFORM_TYPE_NONE )
         .value( "TRANSFORM_TYPE_STATIC_TRANSFORM", OPTIX_TRANSFORM_TYPE_STATIC_TRANSFORM )
         .value( "TRANSFORM_TYPE_MATRIX_MOTION_TRANSFORM", OPTIX_TRANSFORM_TYPE_MATRIX_MOTION_TRANSFORM )
@@ -2598,13 +2762,13 @@ PYBIND11_MODULE( _optix, m )
         .value( "TRANSFORM_TYPE_INSTANCE", OPTIX_TRANSFORM_TYPE_INSTANCE )
         .export_values();
 
-    py::enum_<OptixTraversableGraphFlags>(m, "TraversableGraphFlags", py::arithmetic())
+    nb::enum_<OptixTraversableGraphFlags>(m, "TraversableGraphFlags", nb::is_arithmetic())
         .value( "TRAVERSABLE_GRAPH_FLAG_ALLOW_ANY", OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_ANY )
         .value( "TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_GAS", OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_GAS )
         .value( "TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING", OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING )
         .export_values();
 
-    py::enum_<OptixCompileOptimizationLevel>(m, "CompileOptimizationLevel", py::arithmetic())
+    nb::enum_<OptixCompileOptimizationLevel>(m, "CompileOptimizationLevel", nb::is_arithmetic())
         .value( "COMPILE_OPTIMIZATION_DEFAULT", OPTIX_COMPILE_OPTIMIZATION_DEFAULT )
         .value( "COMPILE_OPTIMIZATION_LEVEL_0", OPTIX_COMPILE_OPTIMIZATION_LEVEL_0 )
         .value( "COMPILE_OPTIMIZATION_LEVEL_1", OPTIX_COMPILE_OPTIMIZATION_LEVEL_1 )
@@ -2612,7 +2776,7 @@ PYBIND11_MODULE( _optix, m )
         .value( "COMPILE_OPTIMIZATION_LEVEL_3", OPTIX_COMPILE_OPTIMIZATION_LEVEL_3 )
         .export_values();
 
-    py::enum_<OptixCompileDebugLevel>(m, "CompileDebugLevel", py::arithmetic())
+    nb::enum_<OptixCompileDebugLevel>(m, "CompileDebugLevel", nb::is_arithmetic())
         IF_OPTIX71(
         .value( "COMPILE_DEBUG_LEVEL_DEFAULT",  OPTIX_COMPILE_DEBUG_LEVEL_DEFAULT  )
         )
@@ -2629,7 +2793,7 @@ PYBIND11_MODULE( _optix, m )
 
 
 #if OPTIX_VERSION >= 70400
-    py::enum_<OptixPayloadTypeID>(m, "PayloadTypeID", py::arithmetic())
+    nb::enum_<OptixPayloadTypeID>(m, "PayloadTypeID", nb::is_arithmetic())
         .value( "PAYLOAD_TYPE_DEFAULT", OPTIX_PAYLOAD_TYPE_DEFAULT )
         .value( "PAYLOAD_TYPE_ID_0", OPTIX_PAYLOAD_TYPE_ID_0 )
         .value( "PAYLOAD_TYPE_ID_1", OPTIX_PAYLOAD_TYPE_ID_1 )
@@ -2641,7 +2805,7 @@ PYBIND11_MODULE( _optix, m )
         .value( "PAYLOAD_TYPE_ID_7", OPTIX_PAYLOAD_TYPE_ID_7 )
         .export_values();
 
-    py::enum_<OptixPayloadSemantics>(m, "PayloadSemantics", py::arithmetic())
+    nb::enum_<OptixPayloadSemantics>(m, "PayloadSemantics", nb::is_arithmetic())
         .value( "PAYLOAD_SEMANTICS_TRACE_CALLER_NONE", OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_NONE )
         .value( "PAYLOAD_SEMANTICS_TRACE_CALLER_READ", OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_READ )
         .value( "PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE", OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE )
@@ -2670,7 +2834,7 @@ PYBIND11_MODULE( _optix, m )
 #endif //OPTIX_VERSION >= 70400
 
 
-    py::enum_<OptixProgramGroupKind>(m, "ProgramGroupKind", py::arithmetic())
+    nb::enum_<OptixProgramGroupKind>(m, "ProgramGroupKind", nb::is_arithmetic())
         .value( "PROGRAM_GROUP_KIND_RAYGEN", OPTIX_PROGRAM_GROUP_KIND_RAYGEN )
         .value( "PROGRAM_GROUP_KIND_MISS", OPTIX_PROGRAM_GROUP_KIND_MISS )
         .value( "PROGRAM_GROUP_KIND_EXCEPTION", OPTIX_PROGRAM_GROUP_KIND_EXCEPTION )
@@ -2678,11 +2842,11 @@ PYBIND11_MODULE( _optix, m )
         .value( "PROGRAM_GROUP_KIND_CALLABLES", OPTIX_PROGRAM_GROUP_KIND_CALLABLES )
         .export_values();
 
-    py::enum_<OptixProgramGroupFlags>(m, "ProgramGroupFlags", py::arithmetic())
+    nb::enum_<OptixProgramGroupFlags>(m, "ProgramGroupFlags", nb::is_arithmetic())
         .value( "PROGRAM_GROUP_FLAGS_NONE", OPTIX_PROGRAM_GROUP_FLAGS_NONE )
         .export_values();
 
-py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
+nb::enum_<OptixExceptionCodes>(m, "ExceptionCodes", nb::is_arithmetic())
         .value( "EXCEPTION_CODE_STACK_OVERFLOW", OPTIX_EXCEPTION_CODE_STACK_OVERFLOW )
         .value( "EXCEPTION_CODE_TRACE_DEPTH_EXCEEDED", OPTIX_EXCEPTION_CODE_TRACE_DEPTH_EXCEEDED )
 #if OPTIX_VERSION < 80000
@@ -2705,7 +2869,7 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
 #endif
         .export_values();
 
-    py::enum_<OptixExceptionFlags>(m, "ExceptionFlags", py::arithmetic())
+    nb::enum_<OptixExceptionFlags>(m, "ExceptionFlags", nb::is_arithmetic())
         .value( "EXCEPTION_FLAG_NONE", OPTIX_EXCEPTION_FLAG_NONE )
         .value( "EXCEPTION_FLAG_STACK_OVERFLOW", OPTIX_EXCEPTION_FLAG_STACK_OVERFLOW )
         .value( "EXCEPTION_FLAG_TRACE_DEPTH", OPTIX_EXCEPTION_FLAG_TRACE_DEPTH )
@@ -2715,7 +2879,7 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
 #endif
         .export_values();
 
-    py::enum_<OptixQueryFunctionTableOptions>(m, "QueryFunctionTableOptions", py::arithmetic())
+    nb::enum_<OptixQueryFunctionTableOptions>(m, "QueryFunctionTableOptions", nb::is_arithmetic())
         .value( "QUERY_FUNCTION_TABLE_OPTION_DUMMY", OPTIX_QUERY_FUNCTION_TABLE_OPTION_DUMMY )
         .export_values();
 
@@ -2726,10 +2890,11 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
     //
     //---------------------------------------------------------------------------
 
-    py::class_<pyoptix::DeviceContext>( m, "DeviceContext" )
+    nb::class_<pyoptix::DeviceContext>( m, "DeviceContext" )
         .def( "destroy", &pyoptix::deviceContextDestroy )
         .def( "getProperty", &pyoptix::deviceContextGetProperty )
-        .def( "setLogCallback", &pyoptix::deviceContextSetLogCallback )
+        .def( "setLogCallback", &pyoptix::deviceContextSetLogCallback,
+               nb::arg( "callbackFunction" ).none(), nb::arg( "callbackLevel" ) )
         .def( "setCacheEnabled", &pyoptix::deviceContextSetCacheEnabled )
         .def( "setCacheLocation", &pyoptix::deviceContextSetCacheLocation )
         .def( "setCacheDatabaseSizes", &pyoptix::deviceContextSetCacheDatabaseSizes )
@@ -2747,8 +2912,8 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
         .def( 
             "programGroupCreate", 
             &pyoptix::programGroupCreate,
-            py::arg( "programDescriptions" )=py::list()
-            IF_OPTIX74( COMMA py::arg( "options" )=py::none()  )
+            nb::arg( "programDescriptions" )=nb::list()
+            IF_OPTIX74( COMMA nb::arg( "options" )=nb::none()  )
         )
         .def( "accelComputeMemoryUsage", &pyoptix::accelComputeMemoryUsage )
         .def( "accelBuild", &pyoptix::accelBuild )
@@ -2757,27 +2922,27 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
         .def( "accelRelocate", &pyoptix::accelRelocate )
         .def( "accelCompact", &pyoptix::accelCompact )
         .def( "denoiserCreate", &pyoptix::denoiserCreate )
-        .def(py::self == py::self)
+        .def(nb::self == nb::self)
         ;
 
-    py::class_<pyoptix::Module>( m, "Module" )
+    nb::class_<pyoptix::Module>( m, "Module" )
         .def( "destroy", &pyoptix::moduleDestroy )
-        .def(py::self == py::self)
+        .def(nb::self == nb::self)
         ;
 
-    py::class_<pyoptix::ProgramGroup>( m, "ProgramGroup" )
+    nb::class_<pyoptix::ProgramGroup>( m, "ProgramGroup" )
         .def( "getStackSize", &pyoptix::programGroupGetStackSize )
         .def( "destroy", &pyoptix::programGroupDestroy )
-        .def(py::self == py::self)
+        .def(nb::self == nb::self)
         ;
 
-    py::class_<pyoptix::Pipeline>( m, "Pipeline" )
+    nb::class_<pyoptix::Pipeline>( m, "Pipeline" )
         .def( "destroy", &pyoptix::pipelineDestroy )
         .def( "setStackSize", &pyoptix::pipelineSetStackSize )
-        .def(py::self == py::self)
+        .def(nb::self == nb::self)
         ;
 
-    py::class_<pyoptix::Denoiser>( m, "Denoiser" )
+    nb::class_<pyoptix::Denoiser>( m, "Denoiser" )
 #if OPTIX_VERSION < 70300
         .def( "setModel", &pyoptix::denoiserSetModel )
 #endif
@@ -2788,7 +2953,7 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
         .def( "computeIntensity", &pyoptix::denoiserComputeIntensity )
         .def( "invokeTiled", &pyoptix::denoiserInvokeTiled )
         IF_OPTIX73( .def( "computeAverageColor", &pyoptix::denoiserComputeAverageColor ) )
-        .def(py::self == py::self)
+        .def(nb::self == nb::self)
         ;
 
 
@@ -2798,31 +2963,32 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
     //
     //---------------------------------------------------------------------------
 
-    py::class_<pyoptix::DeviceContextOptions>(m, "DeviceContextOptions")
+    nb::class_<pyoptix::DeviceContextOptions>(m, "DeviceContextOptions")
         .def(
-            py::init< py::object, int32_t, OptixDeviceContextValidationMode>(),
-            py::arg( "logCallbackFunction" )=py::none(),
-            py::arg( "logCallbackLevel"    )=0,
-            IF_OPTIX72( py::arg( "validationMode" )=OPTIX_DEVICE_CONTEXT_VALIDATION_MODE_OFF )
+            nb::init< nb::object, int32_t, OptixDeviceContextValidationMode>(),
+            nb::arg( "logCallbackFunction" )=nb::none(),
+            nb::arg( "logCallbackLevel"    )=0,
+            IF_OPTIX72( nb::arg( "validationMode" )=OPTIX_DEVICE_CONTEXT_VALIDATION_MODE_OFF )
         )
-        .def_property( "logCallbackFunction",
+        .def_prop_rw( "logCallbackFunction",
             [](const pyoptix::DeviceContextOptions& self)
             { return self.logCallbackFunction; },
-            [](pyoptix::DeviceContextOptions& self, py::object val)
+            [](pyoptix::DeviceContextOptions& self, nb::object val)
             {
                 self.logCallbackFunction= val;
                 self.options.logCallbackFunction = pyoptix::context_log_cb;
                 self.options.logCallbackData = val.ptr();
-            }
+            },
+            nb::arg( "value" ).none()
         )
-        .def_property("logCallbackLevel",
+        .def_prop_rw("logCallbackLevel",
             [](const pyoptix::DeviceContextOptions& self)
             { return self.options.logCallbackLevel;},
             [](pyoptix::DeviceContextOptions& self, int32_t val)
             { self.options.logCallbackLevel = val; }
         )
 #if OPTIX_VERSION >= 70200
-        .def_property("validationMode",
+        .def_prop_rw("validationMode",
             [](const pyoptix::DeviceContextOptions& self)
             { return self.options.validationMode; },
             [](pyoptix::DeviceContextOptions& self, OptixDeviceContextValidationMode val)
@@ -2832,10 +2998,10 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
         ;
 
 
-    py::class_<pyoptix::BuildInputTriangleArray>(m, "BuildInputTriangleArray")
+    nb::class_<pyoptix::BuildInputTriangleArray>(m, "BuildInputTriangleArray")
         .def(
-            py::init<
-                const py::list&,
+            nb::init<
+                const nb::list&,
                 OptixVertexFormat,
                 unsigned int,
                 CUdeviceptr,
@@ -2843,7 +3009,7 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
                 OptixIndicesFormat,
                 unsigned int,
                 CUdeviceptr,
-                const py::list&,
+                const nb::list&,
                 unsigned int,
                 CUdeviceptr,
                 unsigned int,
@@ -2851,120 +3017,120 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
                 unsigned int
                 IF_OPTIX71( COMMA  OptixTransformFormat )
             >(),
-            py::arg( "vertexBuffers_"              ) = py::list(), // list of CUdeviceptr
-            py::arg( "vertexFormat"                ) = 
+            nb::arg( "vertexBuffers_"              ) = nb::list(), // list of CUdeviceptr
+            nb::arg( "vertexFormat"                ) = 
                 IF_OPTIX71_ELSE( OPTIX_VERTEX_FORMAT_NONE, static_cast<OptixVertexFormat>(0x0000u) 
             ),
-            py::arg( "vertexStrideInBytes"         ) = 0u,
-            py::arg( "indexBuffer"                 ) = 0u,
-            py::arg( "numIndexTriplets"            ) = 0u,
-            py::arg( "indexFormat"                 ) = 
+            nb::arg( "vertexStrideInBytes"         ) = 0u,
+            nb::arg( "indexBuffer"                 ) = 0u,
+            nb::arg( "numIndexTriplets"            ) = 0u,
+            nb::arg( "indexFormat"                 ) = 
                 IF_OPTIX71_ELSE( OPTIX_INDICES_FORMAT_NONE, static_cast<OptixIndicesFormat>(0x0000u) 
             ),
-            py::arg( "indexStrideInBytes"          ) = 0u,
-            py::arg( "preTransform"                ) = 0u,
-            py::arg( "flags_"                      ) = py::list(), // list of uint32_t
-            py::arg( "numSbtRecords"               ) = 0u,
-            py::arg( "sbtIndexOffsetBuffer"        ) = 0u,
-            py::arg( "sbtIndexOffsetSizeInBytes"   ) = 0u,
-            py::arg( "sbtIndexOffsetStrideInBytes" ) = 0u,
-            py::arg( "primitiveIndexOffset"        ) = 0u
+            nb::arg( "indexStrideInBytes"          ) = 0u,
+            nb::arg( "preTransform"                ) = 0u,
+            nb::arg( "flags_"                      ) = nb::list(), // list of uint32_t
+            nb::arg( "numSbtRecords"               ) = 0u,
+            nb::arg( "sbtIndexOffsetBuffer"        ) = 0u,
+            nb::arg( "sbtIndexOffsetSizeInBytes"   ) = 0u,
+            nb::arg( "sbtIndexOffsetStrideInBytes" ) = 0u,
+            nb::arg( "primitiveIndexOffset"        ) = 0u
             IF_OPTIX71( COMMA  
-            py::arg( "transformFormat"             ) = OPTIX_TRANSFORM_FORMAT_NONE
+            nb::arg( "transformFormat"             ) = OPTIX_TRANSFORM_FORMAT_NONE
             )
         )
-        .def_property( "vertexBuffers",
+        .def_prop_rw( "vertexBuffers",
             []( const pyoptix::BuildInputTriangleArray& self )
-            { return py::cast( self.vertexBuffers ); },
-            [](pyoptix::BuildInputTriangleArray& self, py::list& val)
-            { self.vertexBuffers =  val.cast<std::vector<CUdeviceptr> >(); }
+            { return nb::cast( self.vertexBuffers ); },
+            [](pyoptix::BuildInputTriangleArray& self, nb::list& val)
+            { self.vertexBuffers =  nb::cast<std::vector<CUdeviceptr> >(val); }
             )
-        .def_property( "numVertices",
+        .def_prop_rw( "numVertices",
             []( const pyoptix::BuildInputTriangleArray& self )
             { return self.build_input.numVertices; },
             [](pyoptix::BuildInputTriangleArray& self, unsigned int val)
             { self.build_input.numVertices = val; }
             )
-        .def_property( "vertexFormat",
+        .def_prop_rw( "vertexFormat",
             []( const pyoptix::BuildInputTriangleArray& self )
             { return self.build_input.vertexFormat; },
             [](pyoptix::BuildInputTriangleArray& self, OptixVertexFormat val)
             { self.build_input.vertexFormat = val; }
             )
-        .def_property( "vertexStrideInBytes",
+        .def_prop_rw( "vertexStrideInBytes",
             []( const pyoptix::BuildInputTriangleArray& self )
             { return self.build_input.vertexStrideInBytes; },
             [](pyoptix::BuildInputTriangleArray& self, unsigned int val)
             { self.build_input.vertexStrideInBytes = val; }
             )
-        .def_property( "indexBuffer",
+        .def_prop_rw( "indexBuffer",
             []( const pyoptix::BuildInputTriangleArray& self )
             { return self.build_input.indexBuffer; },
             [](pyoptix::BuildInputTriangleArray& self, CUdeviceptr val)
             { self.build_input.indexBuffer = val; }
             )
-        .def_property( "numIndexTriplets",
+        .def_prop_rw( "numIndexTriplets",
             []( const pyoptix::BuildInputTriangleArray& self )
             { return self.build_input.numIndexTriplets; },
             [](pyoptix::BuildInputTriangleArray& self, unsigned int val)
             { self.build_input.numIndexTriplets = val; }
             )
-        .def_property( "indexFormat",
+        .def_prop_rw( "indexFormat",
             []( const pyoptix::BuildInputTriangleArray& self )
             { return self.build_input.indexFormat; },
             [](pyoptix::BuildInputTriangleArray& self, OptixIndicesFormat val)
             { self.build_input.indexFormat = val; }
             )
-        .def_property( "indexStrideInBytes",
+        .def_prop_rw( "indexStrideInBytes",
             []( const pyoptix::BuildInputTriangleArray& self )
             { return self.build_input.indexStrideInBytes; },
             [](pyoptix::BuildInputTriangleArray& self, unsigned int val)
             { self.build_input.indexStrideInBytes = val; }
             )
-        .def_property( "preTransform",
+        .def_prop_rw( "preTransform",
             []( const pyoptix::BuildInputTriangleArray& self )
             { return self.build_input.preTransform; },
             [](pyoptix::BuildInputTriangleArray& self, CUdeviceptr val)
             { self.build_input.preTransform = val; }
             )
-        .def_property( "flags",
+        .def_prop_rw( "flags",
             []( const pyoptix::BuildInputTriangleArray& self )
-            { return py::cast( self.flags ); },
-            [](pyoptix::BuildInputTriangleArray& self, py::list& val)
-            { self.flags =  val.cast<std::vector<unsigned int> >(); }
+            { return nb::cast( self.flags ); },
+            [](pyoptix::BuildInputTriangleArray& self, nb::list& val)
+            { self.flags =  nb::cast<std::vector<unsigned int> >(val); }
             )
-        .def_property( "numSbtRecords",
+        .def_prop_rw( "numSbtRecords",
             []( const pyoptix::BuildInputTriangleArray& self )
             { return self.build_input.numSbtRecords; },
             [](pyoptix::BuildInputTriangleArray& self, unsigned int val)
             { self.build_input.numSbtRecords = val; }
             )
-        .def_property( "sbtIndexOffsetBuffer",
+        .def_prop_rw( "sbtIndexOffsetBuffer",
             []( const pyoptix::BuildInputTriangleArray& self )
             { return self.build_input.sbtIndexOffsetBuffer; },
             [](pyoptix::BuildInputTriangleArray& self, CUdeviceptr val)
             { self.build_input.sbtIndexOffsetBuffer = val; }
             )
-        .def_property( "sbtIndexOffsetSizeInBytes",
+        .def_prop_rw( "sbtIndexOffsetSizeInBytes",
             []( const pyoptix::BuildInputTriangleArray& self )
             { return self.build_input.sbtIndexOffsetSizeInBytes; },
             [](pyoptix::BuildInputTriangleArray& self, unsigned int val)
             { self.build_input.sbtIndexOffsetSizeInBytes = val; }
             )
-        .def_property( "sbtIndexOffsetStrideInBytes",
+        .def_prop_rw( "sbtIndexOffsetStrideInBytes",
             []( const pyoptix::BuildInputTriangleArray& self )
             { return self.build_input.sbtIndexOffsetStrideInBytes; },
             [](pyoptix::BuildInputTriangleArray& self, unsigned int val)
             { self.build_input.sbtIndexOffsetStrideInBytes = val; }
             )
-        .def_property( "primitiveIndexOffset",
+        .def_prop_rw( "primitiveIndexOffset",
             []( const pyoptix::BuildInputTriangleArray& self )
             { return self.build_input.primitiveIndexOffset; },
             [](pyoptix::BuildInputTriangleArray& self, unsigned int val)
             { self.build_input.primitiveIndexOffset = val; }
             )
 #if OPTIX_VERSION >= 70100
-        .def_property( "transformFormat",
+        .def_prop_rw( "transformFormat",
             []( const pyoptix::BuildInputTriangleArray& self )
             { return self.build_input.transformFormat; },
             [](pyoptix::BuildInputTriangleArray& self, OptixTransformFormat val)
@@ -2975,110 +3141,110 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
 
 
 #if OPTIX_VERSION > 70100
-    py::class_<pyoptix::BuildInputCurveArray>(m, "BuildInputCurveArray")
+    nb::class_<pyoptix::BuildInputCurveArray>(m, "BuildInputCurveArray")
         .def( 
-            py::init< 
+            nb::init< 
                 OptixPrimitiveType,
                 unsigned int, 
-                const py::list&,
+                const nb::list&,
                 unsigned int,
                 unsigned int,
-                const py::list&,
+                const nb::list&,
                 unsigned int,
-                const py::list&,
+                const nb::list&,
                 unsigned int,
                 CUdeviceptr,
                 unsigned int,
                 unsigned int,
                 unsigned int
             >(), 
-            py::arg( "curveType"                   ) = OPTIX_PRIMITIVE_TYPE_ROUND_LINEAR,
-            py::arg( "numPrimitives"               ) = 0u,
-            py::arg( "vertexBuffers"               ) = py::list(), // list of CUdeviceptr
-            py::arg( "numVertices"                 ) = 0u,
-            py::arg( "vertexStrideInBytes"         ) = 0u,
-            py::arg( "widthBuffers"                ) = py::list(), // list of CUdeviceptr
-            py::arg( "widthStrideInBytes"          ) = 0u,
-            py::arg( "normalBuffers"               ) = py::list(), // list of CUdeviceptr
-            py::arg( "normalStrideInBytes"         ) = 0u,
-            py::arg( "indexBuffer"                 ) = 0llu,
-            py::arg( "indexStrideInBytes"          ) = 0u,
-            py::arg( "flag"                        ) = 0u,
-            py::arg( "primitiveIndexOffset"        ) = 0u
+            nb::arg( "curveType"                   ) = OPTIX_PRIMITIVE_TYPE_ROUND_LINEAR,
+            nb::arg( "numPrimitives"               ) = 0u,
+            nb::arg( "vertexBuffers"               ) = nb::list(), // list of CUdeviceptr
+            nb::arg( "numVertices"                 ) = 0u,
+            nb::arg( "vertexStrideInBytes"         ) = 0u,
+            nb::arg( "widthBuffers"                ) = nb::list(), // list of CUdeviceptr
+            nb::arg( "widthStrideInBytes"          ) = 0u,
+            nb::arg( "normalBuffers"               ) = nb::list(), // list of CUdeviceptr
+            nb::arg( "normalStrideInBytes"         ) = 0u,
+            nb::arg( "indexBuffer"                 ) = 0llu,
+            nb::arg( "indexStrideInBytes"          ) = 0u,
+            nb::arg( "flag"                        ) = 0u,
+            nb::arg( "primitiveIndexOffset"        ) = 0u
         )
-        .def_property( "curveType", 
+        .def_prop_rw( "curveType", 
             []( const pyoptix::BuildInputCurveArray& self ) 
             { return self.build_input.curveType; }, 
             [](pyoptix::BuildInputCurveArray& self, OptixPrimitiveType val) 
             { self.build_input.curveType = val; }
             )
-        .def_property( "numPrimitives", 
+        .def_prop_rw( "numPrimitives", 
             []( const pyoptix::BuildInputCurveArray& self ) 
             { return self.build_input.numPrimitives; }, 
             [](pyoptix::BuildInputCurveArray& self, unsigned int val) 
             { self.build_input.numPrimitives = val; }
             )
-        .def_property( "vertexBuffers", 
+        .def_prop_rw( "vertexBuffers", 
             []( const pyoptix::BuildInputCurveArray& self ) 
-            { return py::cast( self.vertexBuffers ); }, 
-            [](pyoptix::BuildInputCurveArray& self, py::list& val) 
-            { self.vertexBuffers =  val.cast<std::vector<CUdeviceptr> >(); }
+            { return nb::cast( self.vertexBuffers ); }, 
+            [](pyoptix::BuildInputCurveArray& self, nb::list& val) 
+            { self.vertexBuffers =  nb::cast<std::vector<CUdeviceptr> >(val); }
             )
-        .def_property( "numVertices", 
+        .def_prop_rw( "numVertices", 
             []( const pyoptix::BuildInputCurveArray& self ) 
             { return self.build_input.numVertices; }, 
             [](pyoptix::BuildInputCurveArray& self, unsigned int val) 
             { self.build_input.numVertices = val; }
             )
-        .def_property( "vertexStrideInBytes", 
+        .def_prop_rw( "vertexStrideInBytes", 
             []( const pyoptix::BuildInputCurveArray& self ) 
             { return self.build_input.vertexStrideInBytes; }, 
             [](pyoptix::BuildInputCurveArray& self, unsigned int val) 
             { self.build_input.vertexStrideInBytes = val; }
             )
-        .def_property( "widthBuffers", 
+        .def_prop_rw( "widthBuffers", 
             []( const pyoptix::BuildInputCurveArray& self ) 
-            { return py::cast( self.widthBuffers ); }, 
-            [](pyoptix::BuildInputCurveArray& self, py::list& val) 
-            { self.widthBuffers =  val.cast<std::vector<CUdeviceptr> >(); }
+            { return nb::cast( self.widthBuffers ); }, 
+            [](pyoptix::BuildInputCurveArray& self, nb::list& val) 
+            { self.widthBuffers =  nb::cast<std::vector<CUdeviceptr> >(val); }
             )
-        .def_property( "widthStrideInBytes", 
+        .def_prop_rw( "widthStrideInBytes", 
             []( const pyoptix::BuildInputCurveArray& self ) 
             { return self.build_input.widthStrideInBytes; }, 
             [](pyoptix::BuildInputCurveArray& self, unsigned int val) 
             { self.build_input.widthStrideInBytes = val; }
             )
-        .def_property( "normalBuffers", 
+        .def_prop_rw( "normalBuffers", 
             []( const pyoptix::BuildInputCurveArray& self ) 
-            { return py::cast( self.normalBuffers ); }, 
-            [](pyoptix::BuildInputCurveArray& self, py::list& val) 
-            { self.normalBuffers =  val.cast<std::vector<CUdeviceptr> >(); }
+            { return nb::cast( self.normalBuffers ); }, 
+            [](pyoptix::BuildInputCurveArray& self, nb::list& val) 
+            { self.normalBuffers =  nb::cast<std::vector<CUdeviceptr> >(val); }
             )
-        .def_property( "normalStrideInBytes", 
+        .def_prop_rw( "normalStrideInBytes", 
             []( const pyoptix::BuildInputCurveArray& self ) 
             { return self.build_input.normalStrideInBytes; }, 
             [](pyoptix::BuildInputCurveArray& self, unsigned int val) 
             { self.build_input.normalStrideInBytes = val; }
             )
-        .def_property( "indexBuffer", 
+        .def_prop_rw( "indexBuffer", 
             []( const pyoptix::BuildInputCurveArray& self ) 
             { return self.build_input.indexBuffer; }, 
             [](pyoptix::BuildInputCurveArray& self, CUdeviceptr val) 
             { self.build_input.indexBuffer = val; }
             )
-        .def_property( "indexStrideInBytes", 
+        .def_prop_rw( "indexStrideInBytes", 
             []( const pyoptix::BuildInputCurveArray& self ) 
             { return self.build_input.indexStrideInBytes; }, 
             [](pyoptix::BuildInputCurveArray& self, unsigned int val) 
             { self.build_input.indexStrideInBytes = val; }
             )
-        .def_property( "flag", 
+        .def_prop_rw( "flag", 
             []( const pyoptix::BuildInputCurveArray& self ) 
             { return self.build_input.flag; }, 
             [](pyoptix::BuildInputCurveArray& self, unsigned int val) 
             { self.build_input.flag = val; }
             )
-        .def_property( "primitiveIndexOffset", 
+        .def_prop_rw( "primitiveIndexOffset", 
             []( const pyoptix::BuildInputCurveArray& self ) 
             { return self.build_input.primitiveIndexOffset; }, 
             [](pyoptix::BuildInputCurveArray& self, unsigned int val) 
@@ -3089,90 +3255,90 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
 
 
     /* NOTE: Not very useful in python host-side
-    py::class_<OptixAabb>(m, "Aabb")
-        .def( py::init([]() { return std::unique_ptr<OptixAabb>(new OptixAabb{} ); } ) )
-        .def_readwrite( "minX", &OptixAabb::minX )
-        .def_readwrite( "minY", &OptixAabb::minY )
-        .def_readwrite( "minZ", &OptixAabb::minZ )
-        .def_readwrite( "maxX", &OptixAabb::maxX )
-        .def_readwrite( "maxY", &OptixAabb::maxY )
-        .def_readwrite( "maxZ", &OptixAabb::maxZ )
+    nb::class_<OptixAabb>(m, "Aabb")
+        .def( nb::new_([]() { return std::unique_ptr<OptixAabb>(new OptixAabb{} ); } ) )
+        .def_rw( "minX", &OptixAabb::minX )
+        .def_rw( "minY", &OptixAabb::minY )
+        .def_rw( "minZ", &OptixAabb::minZ )
+        .def_rw( "maxX", &OptixAabb::maxX )
+        .def_rw( "maxY", &OptixAabb::maxY )
+        .def_rw( "maxZ", &OptixAabb::maxZ )
         ;
     */
 
 
-    py::class_<pyoptix::BuildInputCustomPrimitiveArray>(m, "BuildInputCustomPrimitiveArray")
+    nb::class_<pyoptix::BuildInputCustomPrimitiveArray>(m, "BuildInputCustomPrimitiveArray")
         .def( 
-            py::init< 
-                const py::list&,
+            nb::init< 
+                const nb::list&,
                 unsigned int,
                 unsigned int,
-                const py::list&,
+                const nb::list&,
                 unsigned int,
                 CUdeviceptr,
                 unsigned int,
                 unsigned int,
                 unsigned int
                 >(), 
-            py::arg( "aabbBuffers"                 ) = py::list(),
-            py::arg( "numPrimitives"               ) = 0u,
-            py::arg( "strideInBytes"               ) = 0u,
-            py::arg( "flags"                       ) = py::list(),
-            py::arg( "numSbtRecords"               ) = 0u,
-            py::arg( "sbtIndexOffsetBuffer"        ) = 0u,
-            py::arg( "sbtIndexOffsetSizeInBytes"   ) = 0u,
-            py::arg( "sbtIndexOffsetStrideInBytes" ) = 0u,
-            py::arg( "primitiveIndexOffset"        ) = 0u
+            nb::arg( "aabbBuffers"                 ) = nb::list(),
+            nb::arg( "numPrimitives"               ) = 0u,
+            nb::arg( "strideInBytes"               ) = 0u,
+            nb::arg( "flags"                       ) = nb::list(),
+            nb::arg( "numSbtRecords"               ) = 0u,
+            nb::arg( "sbtIndexOffsetBuffer"        ) = 0u,
+            nb::arg( "sbtIndexOffsetSizeInBytes"   ) = 0u,
+            nb::arg( "sbtIndexOffsetStrideInBytes" ) = 0u,
+            nb::arg( "primitiveIndexOffset"        ) = 0u
         )
-        .def_property( "aabbBuffers", 
+        .def_prop_rw( "aabbBuffers", 
             []( const pyoptix::BuildInputCustomPrimitiveArray& self ) 
-            { return py::cast( self.aabbBuffers ); }, 
-            [](pyoptix::BuildInputCustomPrimitiveArray& self, py::list& val) 
-            { self.aabbBuffers =  val.cast<std::vector<CUdeviceptr> >(); }
+            { return nb::cast( self.aabbBuffers ); }, 
+            [](pyoptix::BuildInputCustomPrimitiveArray& self, nb::list& val) 
+            { self.aabbBuffers =  nb::cast<std::vector<CUdeviceptr> >(val); }
             )
-        .def_property( "numPrimitives", 
+        .def_prop_rw( "numPrimitives", 
             []( const pyoptix::BuildInputCustomPrimitiveArray& self ) 
             { return self.build_input.numPrimitives; }, 
             [](pyoptix::BuildInputCustomPrimitiveArray& self, unsigned int val) 
             { self.build_input.numPrimitives = val; }
             )
-        .def_property( "strideInBytes", 
+        .def_prop_rw( "strideInBytes", 
             []( const pyoptix::BuildInputCustomPrimitiveArray& self ) 
             { return self.build_input.strideInBytes; }, 
             [](pyoptix::BuildInputCustomPrimitiveArray& self, unsigned int val) 
             { self.build_input.strideInBytes = val; }
             )
-        .def_property( "flags",
+        .def_prop_rw( "flags",
             []( const pyoptix::BuildInputCustomPrimitiveArray& self )
-            { return py::cast( self.flags ); },
-            [](pyoptix::BuildInputCustomPrimitiveArray& self, py::list& val)
-            { self.flags =  val.cast<std::vector<unsigned int> >(); }
+            { return nb::cast( self.flags ); },
+            [](pyoptix::BuildInputCustomPrimitiveArray& self, nb::list& val)
+            { self.flags =  nb::cast<std::vector<unsigned int> >(val); }
             )
-        .def_property( "numSbtRecords",
+        .def_prop_rw( "numSbtRecords",
             []( const pyoptix::BuildInputCustomPrimitiveArray& self )
             { return self.build_input.numSbtRecords; },
             [](pyoptix::BuildInputCustomPrimitiveArray& self, unsigned int val)
             { self.build_input.numSbtRecords = val; }
             )
-        .def_property( "sbtIndexOffsetBuffer",
+        .def_prop_rw( "sbtIndexOffsetBuffer",
             []( const pyoptix::BuildInputCustomPrimitiveArray& self )
             { return self.build_input.sbtIndexOffsetBuffer; },
             [](pyoptix::BuildInputCustomPrimitiveArray& self, CUdeviceptr val)
             { self.build_input.sbtIndexOffsetBuffer = val; }
             )
-        .def_property( "sbtIndexOffsetSizeInBytes",
+        .def_prop_rw( "sbtIndexOffsetSizeInBytes",
             []( const pyoptix::BuildInputCustomPrimitiveArray& self )
             { return self.build_input.sbtIndexOffsetSizeInBytes; },
             [](pyoptix::BuildInputCustomPrimitiveArray& self, unsigned int val)
             { self.build_input.sbtIndexOffsetSizeInBytes = val; }
             )
-        .def_property( "sbtIndexOffsetStrideInBytes",
+        .def_prop_rw( "sbtIndexOffsetStrideInBytes",
             []( const pyoptix::BuildInputCustomPrimitiveArray& self )
             { return self.build_input.sbtIndexOffsetStrideInBytes; },
             [](pyoptix::BuildInputCustomPrimitiveArray& self, unsigned int val)
             { self.build_input.sbtIndexOffsetStrideInBytes = val; }
             )
-        .def_property( "primitiveIndexOffset",
+        .def_prop_rw( "primitiveIndexOffset",
             []( const pyoptix::BuildInputCustomPrimitiveArray& self )
             { return self.build_input.primitiveIndexOffset; },
             [](pyoptix::BuildInputCustomPrimitiveArray& self, unsigned int val)
@@ -3181,30 +3347,30 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
         ;
 
 
-    py::class_<pyoptix::BuildInputInstanceArray>(m, "BuildInputInstanceArray")
+    nb::class_<pyoptix::BuildInputInstanceArray>(m, "BuildInputInstanceArray")
         .def( 
-            py::init< 
+            nb::init< 
                 CUdeviceptr,
                 CUdeviceptr,
                 unsigned int
                 >(), 
-            py::arg( "instances"        ) = 0u,
-            py::arg( "instancePointers" ) = 0u,
-            py::arg( "numInstances"     ) = 0u
+            nb::arg( "instances"        ) = 0u,
+            nb::arg( "instancePointers" ) = 0u,
+            nb::arg( "numInstances"     ) = 0u
         )
-        .def_property( "instances",
+        .def_prop_rw( "instances",
             []( const pyoptix::BuildInputInstanceArray& self )
             { return self.build_input.instances; },
             [](pyoptix::BuildInputInstanceArray& self, CUdeviceptr val)
             { self.setInstances( val ); }
             )
-        .def_property( "instancePointers",
+        .def_prop_rw( "instancePointers",
             []( const pyoptix::BuildInputInstanceArray& self )
             { return self.build_input.instances; },
             [](pyoptix::BuildInputInstanceArray& self, CUdeviceptr val)
             { self.setInstancePointers( val ); }
             )
-        .def_property( "numInstances", 
+        .def_prop_rw( "numInstances", 
             []( const pyoptix::BuildInputInstanceArray& self ) 
             { return self.build_input.numInstances; }, 
             [](pyoptix::BuildInputInstanceArray& self, unsigned int val) 
@@ -3214,70 +3380,70 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
 
 
     /* NOTE: Wrapper type OptixBuildInput not used in python bindings
-    py::class_<OptixBuildInput>(m, "BuildInput")
-        .def( py::init([]() { return std::unique_ptr<OptixBuildInput>(new OptixBuildInput{} ); } ) )
-        .def_readwrite( "type", &OptixBuildInput::type )
-        .def_readwrite( "triangleArray", &OptixBuildInput::triangleArray )
+    nb::class_<OptixBuildInput>(m, "BuildInput")
+        .def( nb::new_([]() { return std::unique_ptr<OptixBuildInput>(new OptixBuildInput{} ); } ) )
+        .def_rw( "type", &OptixBuildInput::type )
+        .def_rw( "triangleArray", &OptixBuildInput::triangleArray )
 #if OPTIX_VERSION >= 70100
-        .def_readwrite( "curveArray", &OptixBuildInput::curveArray )
-        .def_readwrite( "customPrimitiveArray", &OptixBuildInput::customPrimitiveArray )
+        .def_rw( "curveArray", &OptixBuildInput::curveArray )
+        .def_rw( "customPrimitiveArray", &OptixBuildInput::customPrimitiveArray )
 #else
-        .def_readwrite( "aabbArray", &OptixBuildInput::aabbArray )
+        .def_rw( "aabbArray", &OptixBuildInput::aabbArray )
 #endif
-        .def_readwrite( "instanceArray", &OptixBuildInput::instanceArray )
+        .def_rw( "instanceArray", &OptixBuildInput::instanceArray )
         ;
     */
 
 
-    py::class_<pyoptix::Instance>(m, "Instance")
+    nb::class_<pyoptix::Instance>(m, "Instance")
         .def( 
-            py::init< 
-                const py::list&, // 12 floats
+            nb::init< 
+                const nb::list&, // 12 floats
                 uint32_t,
                 uint32_t,
                 uint32_t,
                 uint32_t,
                 OptixTraversableHandle
                 >(), 
-            py::arg( "transform"         ) = py::list(),
-            py::arg( "instanceId"        ) = 0u,
-            py::arg( "sbtOffset"         ) = 0u,
-            py::arg( "visibilityMask"    ) = 0u,
-            py::arg( "flags"             ) = 0u,
-            py::arg( "traversableHandle" ) = 0u
+            nb::arg( "transform"         ) = nb::list(),
+            nb::arg( "instanceId"        ) = 0u,
+            nb::arg( "sbtOffset"         ) = 0u,
+            nb::arg( "visibilityMask"    ) = 0u,
+            nb::arg( "flags"             ) = 0u,
+            nb::arg( "traversableHandle" ) = 0u
         )
-        .def_property( "transform", 
+        .def_prop_rw( "transform", 
             []( const pyoptix::Instance& self ) 
-            { return py::cast( self.instance.transform ); }, 
+            { return nb::cast( self.instance.transform ); }, 
             //nullptr,
-            [](pyoptix::Instance& self, const py::list& val) 
+            [](pyoptix::Instance& self, const nb::list& val) 
             { self.setTransform( val ); }
             )
-        .def_property( "instanceId", 
+        .def_prop_rw( "instanceId", 
             []( const pyoptix::Instance& self ) 
             { return self.instance.instanceId; }, 
             [](pyoptix::Instance& self, uint32_t val) 
             { self.instance.instanceId= val; }
             )
-        .def_property( "sbtOffset", 
+        .def_prop_rw( "sbtOffset", 
             []( const pyoptix::Instance& self ) 
             { return self.instance.sbtOffset; }, 
             [](pyoptix::Instance& self, uint32_t val) 
             { self.instance.sbtOffset = val; }
             )
-        .def_property( "visibilityMask", 
+        .def_prop_rw( "visibilityMask", 
             []( const pyoptix::Instance& self ) 
             { return self.instance.visibilityMask; }, 
             [](pyoptix::Instance& self, uint32_t val) 
             { self.instance.visibilityMask = val; }
             )
-        .def_property( "flags", 
+        .def_prop_rw( "flags", 
             []( const pyoptix::Instance& self ) 
             { return self.instance.flags; }, 
             [](pyoptix::Instance& self, uint32_t val) 
             { self.instance.flags = val; }
             )
-        .def_property( "traversableHandle", 
+        .def_prop_rw( "traversableHandle", 
             []( const pyoptix::Instance& self ) 
             { return self.instance.traversableHandle; }, 
             [](pyoptix::Instance& self, OptixTraversableHandle val) 
@@ -3285,8 +3451,8 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
             )
         ;
 
-    py::class_<OptixMotionOptions>(m, "MotionOptions")
-        .def( py::init(
+    nb::class_<OptixMotionOptions>(m, "MotionOptions")
+        .def( nb::new_(
                 []( uint32_t numKeys,
                     uint32_t flags,
                     float timeBegin,
@@ -3302,19 +3468,19 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
                 }
 
             ),
-            py::arg( "numKeys"   ) = 0u,
-            py::arg( "flags"     ) = 0u,
-            py::arg( "timeBegin" ) = 0.0f,
-            py::arg( "timeEnd"   ) = 0.0f
+            nb::arg( "numKeys"   ) = 0u,
+            nb::arg( "flags"     ) = 0u,
+            nb::arg( "timeBegin" ) = 0.0f,
+            nb::arg( "timeEnd"   ) = 0.0f
         )
-        .def_readwrite( "numKeys", &OptixMotionOptions::numKeys )
-        .def_readwrite( "flags", &OptixMotionOptions::flags )
-        .def_readwrite( "timeBegin", &OptixMotionOptions::timeBegin )
-        .def_readwrite( "timeEnd", &OptixMotionOptions::timeEnd )
+        .def_rw( "numKeys", &OptixMotionOptions::numKeys )
+        .def_rw( "flags", &OptixMotionOptions::flags )
+        .def_rw( "timeBegin", &OptixMotionOptions::timeBegin )
+        .def_rw( "timeEnd", &OptixMotionOptions::timeEnd )
         ;
 
-    py::class_<OptixAccelBuildOptions>(m, "AccelBuildOptions")
-        .def( py::init(
+    nb::class_<OptixAccelBuildOptions>(m, "AccelBuildOptions")
+        .def( nb::new_(
                 []( unsigned int buildFlags,
                     OptixBuildOperation operation,
                     const OptixMotionOptions& motionOptions
@@ -3327,40 +3493,40 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
                     return opts;
                 }
             ),
-            py::arg( "buildFlags"    ) = 0,
-            py::arg( "operation"     ) = OPTIX_BUILD_OPERATION_BUILD,
-            py::arg( "motionOptions" ) = OptixMotionOptions{}
+            nb::arg( "buildFlags"    ) = 0,
+            nb::arg( "operation"     ) = OPTIX_BUILD_OPERATION_BUILD,
+            nb::arg( "motionOptions" ) = OptixMotionOptions{}
         )
-        .def_readwrite( "buildFlags", &OptixAccelBuildOptions::buildFlags )
-        .def_readwrite( "operation", &OptixAccelBuildOptions::operation )
-        .def_readwrite( "motionOptions", &OptixAccelBuildOptions::motionOptions )
+        .def_rw( "buildFlags", &OptixAccelBuildOptions::buildFlags )
+        .def_rw( "operation", &OptixAccelBuildOptions::operation )
+        .def_rw( "motionOptions", &OptixAccelBuildOptions::motionOptions )
         ;
 
 
-    py::class_<OptixAccelBufferSizes>(m, "AccelBufferSizes")
-        .def( py::init([]() { return std::unique_ptr<OptixAccelBufferSizes>(new OptixAccelBufferSizes{} ); } ) )
-        .def_readonly( "outputSizeInBytes", &OptixAccelBufferSizes::outputSizeInBytes )
-        .def_readonly( "tempSizeInBytes", &OptixAccelBufferSizes::tempSizeInBytes )
-        .def_readonly( "tempUpdateSizeInBytes", &OptixAccelBufferSizes::tempUpdateSizeInBytes )
+    nb::class_<OptixAccelBufferSizes>(m, "AccelBufferSizes")
+        .def( nb::new_([]() { return std::unique_ptr<OptixAccelBufferSizes>(new OptixAccelBufferSizes{} ); } ) )
+        .def_ro( "outputSizeInBytes", &OptixAccelBufferSizes::outputSizeInBytes )
+        .def_ro( "tempSizeInBytes", &OptixAccelBufferSizes::tempSizeInBytes )
+        .def_ro( "tempUpdateSizeInBytes", &OptixAccelBufferSizes::tempUpdateSizeInBytes )
         ;
 
 
-    py::class_<pyoptix::AccelEmitDesc>(m, "AccelEmitDesc")
+    nb::class_<pyoptix::AccelEmitDesc>(m, "AccelEmitDesc")
         .def( 
-            py::init< 
+            nb::init< 
                 CUdeviceptr,
                 OptixAccelPropertyType 
                 >(), 
-            py::arg( "result" ) = 0u,
-            py::arg( "type"   ) = 0u
+            nb::arg( "result" ) = 0u,
+            nb::arg( "type"   ) = 0u
         )
-        .def_property( "result",
+        .def_prop_rw( "result",
             []( const pyoptix::AccelEmitDesc& self )
             { return self.desc.result; },
             [](pyoptix::AccelEmitDesc& self, CUdeviceptr val)
             { self.desc.result = val; }
             )
-        .def_property( "type", 
+        .def_prop_rw( "type", 
             []( const pyoptix::AccelEmitDesc& self ) 
             { return self.desc.type; }, 
             [](pyoptix::AccelEmitDesc& self, OptixAccelPropertyType val) 
@@ -3369,258 +3535,258 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
         ;
 
 #if OPTIX_VERSION < 70600
-    py::class_<OptixAccelRelocationInfo>(m, "AccelRelocationInfo")
-        .def( py::init([]() { return std::unique_ptr<OptixAccelRelocationInfo>(new OptixAccelRelocationInfo{} ); } ) )
+    nb::class_<OptixAccelRelocationInfo>(m, "AccelRelocationInfo")
+        .def( nb::new_([]() { return std::unique_ptr<OptixAccelRelocationInfo>(new OptixAccelRelocationInfo{} ); } ) )
         // NB: info field is internal only so not making accessible
         ;
 #else
-    py::class_<OptixRelocationInfo>(m, "RelocationInfo")
-        .def( py::init([]() { return std::unique_ptr<OptixRelocationInfo>(new OptixRelocationInfo{} ); } ) )
+    nb::class_<OptixRelocationInfo>(m, "RelocationInfo")
+        .def( nb::new_([]() { return std::unique_ptr<OptixRelocationInfo>(new OptixRelocationInfo{} ); } ) )
         // NB: info field is internal only so not making accessible
         ;
 #endif
 
-    py::class_<pyoptix::StaticTransform>(m, "StaticTransform")
+    nb::class_<pyoptix::StaticTransform>(m, "StaticTransform")
         .def( 
-            py::init< 
+            nb::init< 
                 OptixTraversableHandle,
-                const py::list&, // 12 floats
-                const py::list& // 12 floats
+                const nb::list&, // 12 floats
+                const nb::list& // 12 floats
                 >(), 
-            py::arg( "child"        ) = 0u,
-            py::arg( "transform"    ) = py::list(),
-            py::arg( "invTransform" ) = py::list()
+            nb::arg( "child"        ) = 0u,
+            nb::arg( "transform"    ) = nb::list(),
+            nb::arg( "invTransform" ) = nb::list()
         )
-        .def_property( "child", 
+        .def_prop_rw( "child", 
             []( const pyoptix::StaticTransform& self ) 
             { return self.transform.child; }, 
             [](pyoptix::StaticTransform& self, OptixTraversableHandle val) 
             { self.transform.child= val; }
             )
-        .def_property( "transform", 
+        .def_prop_rw( "transform", 
             []( const pyoptix::StaticTransform& self ) 
-            { return py::cast( self.transform.transform ); }, 
+            { return nb::cast( self.transform.transform ); }, 
             //nullptr,
-            [](pyoptix::StaticTransform& self, const py::list& val) 
+            [](pyoptix::StaticTransform& self, const nb::list& val) 
             { self.setTransform( val ); }
             )
-        .def_property( "invTransform", 
+        .def_prop_rw( "invTransform", 
             []( const pyoptix::StaticTransform& self ) 
-            { return py::cast( self.transform.invTransform ); }, 
+            { return nb::cast( self.transform.invTransform ); }, 
             //nullptr,
-            [](pyoptix::StaticTransform& self, const py::list& val) 
+            [](pyoptix::StaticTransform& self, const nb::list& val) 
             { self.setInvTransform( val ); }
             )
         .def( "getBytes", &pyoptix::StaticTransform::getBytes )
         ;
 
 
-    py::class_<pyoptix::MatrixMotionTransform>(m, "MatrixMotionTransform")
+    nb::class_<pyoptix::MatrixMotionTransform>(m, "MatrixMotionTransform")
         .def( 
-            py::init< 
+            nb::init< 
                 OptixTraversableHandle,
                 //pyoptix::MotionOptions, 
                 OptixMotionOptions, 
-                const py::list& // N*12 floats where N >= 2
+                const nb::list& // N*12 floats where N >= 2
                 >(), 
-            py::arg( "child"         ) = 0u,
-            py::arg( "motionOptions" ) = OptixMotionOptions{},
-            py::arg( "transform"     ) = py::list() 
+            nb::arg( "child"         ) = 0u,
+            nb::arg( "motionOptions" ) = OptixMotionOptions{},
+            nb::arg( "transform"     ) = nb::list() 
         )
-        .def_property( "child", 
+        .def_prop_rw( "child", 
             []( const pyoptix::MatrixMotionTransform& self ) 
             { return self.mtransform.child; }, 
             [](pyoptix::MatrixMotionTransform& self, OptixTraversableHandle val) 
             { self.mtransform.child= val; }
             )
-        .def_property( "motionOptions", 
+        .def_prop_rw( "motionOptions", 
             []( const pyoptix::MatrixMotionTransform& self ) 
             { return OptixMotionOptions( self.mtransform.motionOptions ); }, 
             [](pyoptix::MatrixMotionTransform& self, const OptixMotionOptions& val) 
             { self.mtransform.motionOptions = val; }
             )
-        .def_property( "transform", 
+        .def_prop_rw( "transform", 
             nullptr,
-            [](pyoptix::MatrixMotionTransform& self, const py::list& val) 
+            [](pyoptix::MatrixMotionTransform& self, const nb::list& val) 
             { self.setTransform( val ); }
             )
         .def( "getBytes", &pyoptix::MatrixMotionTransform::getBytes )
         ;
 
 //KEITH
-    py::class_<OptixSRTData>(m, "SRTData")
-        .def( py::init([]() { return std::unique_ptr<OptixSRTData>(new OptixSRTData{} ); } ) )
-        .def_readwrite( "tz", &OptixSRTData::tz )
+    nb::class_<OptixSRTData>(m, "SRTData")
+        .def( nb::new_([]() { return std::unique_ptr<OptixSRTData>(new OptixSRTData{} ); } ) )
+        .def_rw( "tz", &OptixSRTData::tz )
         ;
 
-    py::class_<OptixSRTMotionTransform>(m, "SRTMotionTransform")
-        .def( py::init([]() { return std::unique_ptr<OptixSRTMotionTransform>(new OptixSRTMotionTransform{} ); } ) )
-        .def_readwrite( "child", &OptixSRTMotionTransform::child )
-        .def_readwrite( "motionOptions", &OptixSRTMotionTransform::motionOptions )
+    nb::class_<OptixSRTMotionTransform>(m, "SRTMotionTransform")
+        .def( nb::new_([]() { return std::unique_ptr<OptixSRTMotionTransform>(new OptixSRTMotionTransform{} ); } ) )
+        .def_rw( "child", &OptixSRTMotionTransform::child )
+        .def_rw( "motionOptions", &OptixSRTMotionTransform::motionOptions )
         ;
 
-    py::class_<OptixImage2D>(m, "Image2D")
-        .def( py::init([]() { return std::unique_ptr<OptixImage2D>(new OptixImage2D{} ); } ) )
-        .def_readwrite( "data", &OptixImage2D::data )
-        .def_readwrite( "width", &OptixImage2D::width )
-        .def_readwrite( "height", &OptixImage2D::height )
-        .def_readwrite( "rowStrideInBytes", &OptixImage2D::rowStrideInBytes )
-        .def_readwrite( "pixelStrideInBytes", &OptixImage2D::pixelStrideInBytes )
-        .def_readwrite( "format", &OptixImage2D::format )
+    nb::class_<OptixImage2D>(m, "Image2D")
+        .def( nb::new_([]() { return std::unique_ptr<OptixImage2D>(new OptixImage2D{} ); } ) )
+        .def_rw( "data", &OptixImage2D::data )
+        .def_rw( "width", &OptixImage2D::width )
+        .def_rw( "height", &OptixImage2D::height )
+        .def_rw( "rowStrideInBytes", &OptixImage2D::rowStrideInBytes )
+        .def_rw( "pixelStrideInBytes", &OptixImage2D::pixelStrideInBytes )
+        .def_rw( "format", &OptixImage2D::format )
         ;
 
 #if OPTIX_VERSION >= 70300
-    py::class_<OptixDenoiserOptions>(m, "DenoiserOptions")
-        .def( py::init([]() { return std::unique_ptr<OptixDenoiserOptions>(new OptixDenoiserOptions{} ); } ) )
-        .def_readwrite( "guideAlbedo", &OptixDenoiserOptions::guideAlbedo )
-        .def_readwrite( "guideNormal", &OptixDenoiserOptions::guideNormal )
+    nb::class_<OptixDenoiserOptions>(m, "DenoiserOptions")
+        .def( nb::new_([]() { return std::unique_ptr<OptixDenoiserOptions>(new OptixDenoiserOptions{} ); } ) )
+        .def_rw( "guideAlbedo", &OptixDenoiserOptions::guideAlbedo )
+        .def_rw( "guideNormal", &OptixDenoiserOptions::guideNormal )
 #    if OPTIX_VERSION >= 80000 
-        .def_readwrite( "denoiseAlpha", &OptixDenoiserOptions::denoiseAlpha )
+        .def_rw( "denoiseAlpha", &OptixDenoiserOptions::denoiseAlpha )
 #    endif
         ;
 
-    py::class_<OptixDenoiserLayer>( m, "DenoiserLayer" )
-        .def( py::init([]() { return std::unique_ptr<OptixDenoiserLayer>(new OptixDenoiserLayer{} ); } ) )
-        .def_readwrite( "input",          &OptixDenoiserLayer::input)
-        .def_readwrite( "previousOutput", &OptixDenoiserLayer::previousOutput)
-        .def_readwrite( "output",         &OptixDenoiserLayer::output)
+    nb::class_<OptixDenoiserLayer>( m, "DenoiserLayer" )
+        .def( nb::new_([]() { return std::unique_ptr<OptixDenoiserLayer>(new OptixDenoiserLayer{} ); } ) )
+        .def_rw( "input",          &OptixDenoiserLayer::input)
+        .def_rw( "previousOutput", &OptixDenoiserLayer::previousOutput)
+        .def_rw( "output",         &OptixDenoiserLayer::output)
         ;
     
-    py::class_<OptixDenoiserGuideLayer>( m, "DenoiserGuideLayer" )
-        .def( py::init([]() { return std::unique_ptr<OptixDenoiserGuideLayer>(new OptixDenoiserGuideLayer{} ); } ) )
-        .def_readwrite( "albedo", &OptixDenoiserGuideLayer::albedo )
-        .def_readwrite( "normal", &OptixDenoiserGuideLayer::normal )
-        .def_readwrite( "flow",   &OptixDenoiserGuideLayer::flow )
+    nb::class_<OptixDenoiserGuideLayer>( m, "DenoiserGuideLayer" )
+        .def( nb::new_([]() { return std::unique_ptr<OptixDenoiserGuideLayer>(new OptixDenoiserGuideLayer{} ); } ) )
+        .def_rw( "albedo", &OptixDenoiserGuideLayer::albedo )
+        .def_rw( "normal", &OptixDenoiserGuideLayer::normal )
+        .def_rw( "flow",   &OptixDenoiserGuideLayer::flow )
         ;
 
 #elif OPTIX_VERSION <= 70200
-    py::class_<OptixDenoiserOptions>(m, "DenoiserOptions")
-        .def( py::init([]() { return std::unique_ptr<OptixDenoiserOptions>(new OptixDenoiserOptions{} ); } ) )
-        .def_readwrite( "inputKind", &OptixDenoiserOptions::inputKind )
+    nb::class_<OptixDenoiserOptions>(m, "DenoiserOptions")
+        .def( nb::new_([]() { return std::unique_ptr<OptixDenoiserOptions>(new OptixDenoiserOptions{} ); } ) )
+        .def_rw( "inputKind", &OptixDenoiserOptions::inputKind )
         ;
 #endif
 
-    py::class_<OptixDenoiserParams>(m, "DenoiserParams")
-        .def( py::init([]() { return std::unique_ptr<OptixDenoiserParams>(new OptixDenoiserParams{} ); } ) )
+    nb::class_<OptixDenoiserParams>(m, "DenoiserParams")
+        .def( nb::new_([]() { return std::unique_ptr<OptixDenoiserParams>(new OptixDenoiserParams{} ); } ) )
 #if OPTIX_VERSION < 80000 
-        .def_readwrite( "denoiseAlpha", &OptixDenoiserParams::denoiseAlpha )
+        .def_rw( "denoiseAlpha", &OptixDenoiserParams::denoiseAlpha )
 #endif
-        .def_readwrite( "hdrIntensity", &OptixDenoiserParams::hdrIntensity )
-        .def_readwrite( "blendFactor", &OptixDenoiserParams::blendFactor )
+        .def_rw( "hdrIntensity", &OptixDenoiserParams::hdrIntensity )
+        .def_rw( "blendFactor", &OptixDenoiserParams::blendFactor )
         IF_OPTIX72(
-        .def_readwrite( "hdrAverageColor", &OptixDenoiserParams::hdrAverageColor )
+        .def_rw( "hdrAverageColor", &OptixDenoiserParams::hdrAverageColor )
         )
         ;
 
-    py::class_<OptixDenoiserSizes>(m, "DenoiserSizes")
-        .def( py::init([]() { return std::unique_ptr<OptixDenoiserSizes>(new OptixDenoiserSizes{} ); } ) )
-        .def_readwrite( "stateSizeInBytes", &OptixDenoiserSizes::stateSizeInBytes )
+    nb::class_<OptixDenoiserSizes>(m, "DenoiserSizes")
+        .def( nb::new_([]() { return std::unique_ptr<OptixDenoiserSizes>(new OptixDenoiserSizes{} ); } ) )
+        .def_rw( "stateSizeInBytes", &OptixDenoiserSizes::stateSizeInBytes )
 #if OPTIX_VERSION > 70000
-        .def_readwrite( "withOverlapScratchSizeInBytes", &OptixDenoiserSizes::withOverlapScratchSizeInBytes )
-        .def_readwrite( "withoutOverlapScratchSizeInBytes", &OptixDenoiserSizes::withoutOverlapScratchSizeInBytes )
+        .def_rw( "withOverlapScratchSizeInBytes", &OptixDenoiserSizes::withOverlapScratchSizeInBytes )
+        .def_rw( "withoutOverlapScratchSizeInBytes", &OptixDenoiserSizes::withoutOverlapScratchSizeInBytes )
 #else
-        .def_readwrite( "minimumScratchSizeInBytes", &OptixDenoiserSizes::minimumScratchSizeInBytes )
-        .def_readwrite( "recommendedScratchSizeInBytes", &OptixDenoiserSizes::recommendedScratchSizeInBytes )
+        .def_rw( "minimumScratchSizeInBytes", &OptixDenoiserSizes::minimumScratchSizeInBytes )
+        .def_rw( "recommendedScratchSizeInBytes", &OptixDenoiserSizes::recommendedScratchSizeInBytes )
 #endif
-        .def_readwrite( "overlapWindowSizeInPixels", &OptixDenoiserSizes::overlapWindowSizeInPixels )
+        .def_rw( "overlapWindowSizeInPixels", &OptixDenoiserSizes::overlapWindowSizeInPixels )
         ;
 
 
 #if OPTIX_VERSION >= 70200
-    py::class_<pyoptix::ModuleCompileBoundValueEntry>(
+    nb::class_<pyoptix::ModuleCompileBoundValueEntry>(
             m, "ModuleCompileBoundValueEntry"
             )
         .def(
-            py::init< size_t, py::buffer, const std::string& >(),
-            py::arg( "pipelineParamOffsetInBytes" ) = 0u,
-            py::arg( "boundValue"                 ) = py::bytes(),
-            py::arg( "annotation"                 ) = ""
+            nb::init< size_t, nb::handle, const pyoptix::StrOrBytes& >(),
+            nb::arg( "pipelineParamOffsetInBytes" ) = 0u,
+            nb::arg( "boundValue"                 ) = nb::bytes(""),
+            nb::arg( "annotation"                 ) = ""
             )
-        .def_property( "pipelineParamOffsetInBytes",
+        .def_prop_rw( "pipelineParamOffsetInBytes",
             [](const pyoptix::ModuleCompileBoundValueEntry& self)
             { return self.entry.pipelineParamOffsetInBytes; },
             [](pyoptix::ModuleCompileBoundValueEntry& self, size_t val)
             { self.entry.pipelineParamOffsetInBytes = val;  }
             )
-        .def_property_readonly( "sizeInBytes",
+        .def_prop_ro( "sizeInBytes",
             [](const pyoptix::ModuleCompileBoundValueEntry& self)
             { return self.entry.sizeInBytes; }
             )
-        .def_property( "boundValue",
+        .def_prop_rw( "boundValue",
             //[](const pyoptix::ModuleCompileBoundValueEntry& self)
             //{ return self.boundValue; },
             nullptr,
-            [](pyoptix::ModuleCompileBoundValueEntry& self, py::buffer val)
+            [](pyoptix::ModuleCompileBoundValueEntry& self, nb::handle val)
             { self.setBoundValue( val );  }
             )
-        .def_property( "annotation",
+        .def_prop_rw( "annotation",
             [](const pyoptix::ModuleCompileBoundValueEntry& self)
             { return self.annotation; },
             [](pyoptix::ModuleCompileBoundValueEntry& self,
-               std::string&& val)
-            { self.setAnnotation( std::move( val ) );  }
+               const pyoptix::StrOrBytes& val)
+            { self.setAnnotation( val );  }
             )
         ;
 #endif // OPTIX_VERSION >= 70200
 
 
 #if OPTIX_VERSION >= 70400
-    py::class_<pyoptix::PayloadType>(
+    nb::class_<pyoptix::PayloadType>(
             m, "PayloadType"
             )
         .def(
-            py::init<py::list>(),
-            py::arg( "payloadSemantics" ) = py::list()
+            nb::init<nb::list>(),
+            nb::arg( "payloadSemantics" ) = nb::list()
             )
-        .def_property( "pipelineParamOffsetInBytes",
+        .def_prop_rw( "pipelineParamOffsetInBytes",
             [](const pyoptix::ModuleCompileBoundValueEntry& self)
             { return self.entry.pipelineParamOffsetInBytes; },
             [](pyoptix::ModuleCompileBoundValueEntry& self, size_t val)
             { self.entry.pipelineParamOffsetInBytes = val;  }
             )
-        .def_property( "payloadSemantics",
+        .def_prop_rw( "payloadSemantics",
             //[](const pyoptix::PayloadType& self)
             //{ return self.payloadSemantics; },
             nullptr,
-            [](pyoptix::PayloadType& self, py::list val)
+            [](pyoptix::PayloadType& self, nb::list val)
             { self.setPayloadSemantics( val );  }
             )
         ;
 #endif // OPTIX_VERSION >= 70400
 
 
-    py::class_<pyoptix::ModuleCompileOptions>(m, "ModuleCompileOptions")
+    nb::class_<pyoptix::ModuleCompileOptions>(m, "ModuleCompileOptions")
         .def(
-            py::init<
+            nb::init<
                 int32_t,
                 OptixCompileOptimizationLevel,
                 OptixCompileDebugLevel
                 IF_OPTIX72( COMMA std::vector<pyoptix::ModuleCompileBoundValueEntry>&& )
                 IF_OPTIX74( COMMA std::vector<pyoptix::PayloadType>&&  )
                 >(),
-            py::arg( "maxRegisterCount" ) = 0u,
-            py::arg( "optLevel"         ) = OPTIX_COMPILE_OPTIMIZATION_DEFAULT,
-            py::arg( "debugLevel"       ) = 
+            nb::arg( "maxRegisterCount" ) = 0u,
+            nb::arg( "optLevel"         ) = OPTIX_COMPILE_OPTIMIZATION_DEFAULT,
+            nb::arg( "debugLevel"       ) = 
             IF_OPTIX71_ELSE( 
                 OPTIX_COMPILE_DEBUG_LEVEL_DEFAULT, OPTIX_COMPILE_DEBUG_LEVEL_LINEINFO 
             )
-            IF_OPTIX72( COMMA py::arg( "boundValues"  ) = std::vector<pyoptix::ModuleCompileBoundValueEntry>() )
-            IF_OPTIX74( COMMA py::arg( "payloadTypes" ) = std::vector<pyoptix::PayloadType>() )
+            IF_OPTIX72( COMMA nb::arg( "boundValues"  ) = std::vector<pyoptix::ModuleCompileBoundValueEntry>() )
+            IF_OPTIX74( COMMA nb::arg( "payloadTypes" ) = std::vector<pyoptix::PayloadType>() )
             )
-        .def_property( "maxRegisterCount",
+        .def_prop_rw( "maxRegisterCount",
             [](const pyoptix::ModuleCompileOptions& self)
             { return self.options.maxRegisterCount; },
             [](pyoptix::ModuleCompileOptions& self, int32_t val)
             { self.options.maxRegisterCount = val;  }
             )
-        .def_property( "optLevel",
+        .def_prop_rw( "optLevel",
             [](const pyoptix::ModuleCompileOptions& self)
             { return self.options.optLevel; },
             [](pyoptix::ModuleCompileOptions& self,
                OptixCompileOptimizationLevel val)
             { self.options.optLevel = val; }
             )
-        .def_property( "debugLevel",
+        .def_prop_rw( "debugLevel",
             [](const pyoptix::ModuleCompileOptions& self)
             { return self.options.debugLevel; },
             [](pyoptix::ModuleCompileOptions& self,
@@ -3628,7 +3794,7 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
             { self.options.debugLevel = val; }
             )
 #if OPTIX_VERSION >= 70200
-        .def_property( "boundValues",
+        .def_prop_rw( "boundValues",
             // This doesnt do what you probably want it to so disable it
             //[](const pyoptix::ModuleCompileOptions& self)
             //{ return self.boundValues; },
@@ -3639,7 +3805,7 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
             )
 #endif
 #if OPTIX_VERSION >= 70400
-        .def_property( "payloadTypes",
+        .def_prop_rw( "payloadTypes",
             // This doesnt do what you probably want it to so disable it
             //[](const pyoptix::PayloadType& self)
             //{ return self.payloadTypes; },
@@ -3652,58 +3818,58 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
         ;
 
 
-    py::class_<pyoptix::ProgramGroupDesc>(m, "ProgramGroupDesc")
+    nb::class_<pyoptix::ProgramGroupDesc>(m, "ProgramGroupDesc")
         .def(
-            py::init<
+            nb::init<
                 uint32_t,
 
-                const char*,             //  raygenEntryFunctionName
+                const std::optional<pyoptix::StrOrBytes>&,             //  raygenEntryFunctionName
                 const pyoptix::Module,   //  raygenModule
 
-                const char*,             //  missEntryFunctionName
+                const std::optional<pyoptix::StrOrBytes>&,             //  missEntryFunctionName
                 const pyoptix::Module,   //  missModule
 
-                const char*,             //  exceptionEntryFunctionName
+                const std::optional<pyoptix::StrOrBytes>&,             //  exceptionEntryFunctionName
                 const pyoptix::Module,   //  exceptionModule
 
-                const char*,             //  callablesEntryFunctionNameDC
+                const std::optional<pyoptix::StrOrBytes>&,             //  callablesEntryFunctionNameDC
                 const pyoptix::Module,   //  callablesModuleDC
 
-                const char*,             //  callablesEntryFunctionNameCC
+                const std::optional<pyoptix::StrOrBytes>&,             //  callablesEntryFunctionNameCC
                 const pyoptix::Module,   //  callablesModuleCC
 
-                const char*,             //  hitgroupEntryFunctionNameCH
+                const std::optional<pyoptix::StrOrBytes>&,             //  hitgroupEntryFunctionNameCH
                 const pyoptix::Module,   //  hitgroupModuleCH
-                const char*,             //  hitgroupEntryFunctionNameAH
+                const std::optional<pyoptix::StrOrBytes>&,             //  hitgroupEntryFunctionNameAH
                 const pyoptix::Module,   //  hitgroupModuleAH
-                const char*,             //  hitgroupEntryFunctionNameIS
+                const std::optional<pyoptix::StrOrBytes>&,             //  hitgroupEntryFunctionNameIS
                 const pyoptix::Module    //  hitgroupModuleIS
                 >(),
-            py::arg( "flags"                        ) = 0u,
-            py::arg( "raygenEntryFunctionName"      ) = nullptr,
-            py::arg( "raygenModule"                 ) = pyoptix::Module{},
-            py::arg( "missEntryFunctionName"        ) = nullptr,
-            py::arg( "missModule"                   ) = pyoptix::Module{},
-            py::arg( "exceptionEntryFunctionName"   ) = nullptr,
-            py::arg( "exceptionModule"              ) = pyoptix::Module{},
-            py::arg( "callablesEntryFunctionNameDC" ) = nullptr,
-            py::arg( "callablesModuleDC"            ) = pyoptix::Module{},
-            py::arg( "callablesEntryFunctionNameCC" ) = nullptr,
-            py::arg( "callablesModuleCC"            ) = pyoptix::Module{},
-            py::arg( "hitgroupEntryFunctionNameCH"  ) = nullptr,
-            py::arg( "hitgroupModuleCH"             ) = pyoptix::Module{},
-            py::arg( "hitgroupEntryFunctionNameAH"  ) = nullptr,
-            py::arg( "hitgroupModuleAH"             ) = pyoptix::Module{},
-            py::arg( "hitgroupEntryFunctionNameIS"  ) = nullptr,
-            py::arg( "hitgroupModuleIS"             ) = pyoptix::Module{}
+            nb::arg( "flags"                        ) = 0u,
+            nb::arg( "raygenEntryFunctionName"      ) = nb::none(),
+            nb::arg( "raygenModule"                 ) = pyoptix::Module{},
+            nb::arg( "missEntryFunctionName"        ) = nb::none(),
+            nb::arg( "missModule"                   ) = pyoptix::Module{},
+            nb::arg( "exceptionEntryFunctionName"   ) = nb::none(),
+            nb::arg( "exceptionModule"              ) = pyoptix::Module{},
+            nb::arg( "callablesEntryFunctionNameDC" ) = nb::none(),
+            nb::arg( "callablesModuleDC"            ) = pyoptix::Module{},
+            nb::arg( "callablesEntryFunctionNameCC" ) = nb::none(),
+            nb::arg( "callablesModuleCC"            ) = pyoptix::Module{},
+            nb::arg( "hitgroupEntryFunctionNameCH"  ) = nb::none(),
+            nb::arg( "hitgroupModuleCH"             ) = pyoptix::Module{},
+            nb::arg( "hitgroupEntryFunctionNameAH"  ) = nb::none(),
+            nb::arg( "hitgroupModuleAH"             ) = pyoptix::Module{},
+            nb::arg( "hitgroupEntryFunctionNameIS"  ) = nb::none(),
+            nb::arg( "hitgroupModuleIS"             ) = pyoptix::Module{}
             )
-        .def_property( "flags",
+        .def_prop_rw( "flags",
             []( pyoptix::ProgramGroupDesc& self )
             { return self.program_group_desc.flags; },
             []( pyoptix::ProgramGroupDesc& self, uint32_t flags )
             { self.program_group_desc.flags = flags; }
         )
-        .def_property( "raygenModule",
+        .def_prop_rw( "raygenModule",
             []( pyoptix::ProgramGroupDesc& self )
             { return pyoptix::Module{ self.program_group_desc.raygen.module }; },
             []( pyoptix::ProgramGroupDesc& self, const pyoptix::Module& module )
@@ -3712,16 +3878,16 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
                 self.program_group_desc.raygen.module = module.module;
             }
         )
-        .def_property( "raygenEntryFunctionName",
+        .def_prop_rw( "raygenEntryFunctionName",
             []( pyoptix::ProgramGroupDesc& self )
             { return self.entryFunctionName0; },
-            []( pyoptix::ProgramGroupDesc& self, const std::string& name )
+            []( pyoptix::ProgramGroupDesc& self, const pyoptix::StrOrBytes& name )
             {
                 self.program_group_desc.kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
                 self.entryFunctionName0      = name;
             }
         )
-        .def_property( "missModule",
+        .def_prop_rw( "missModule",
             []( pyoptix::ProgramGroupDesc& self )
             { return pyoptix::Module{ self.program_group_desc.miss.module }; },
             []( pyoptix::ProgramGroupDesc& self, const pyoptix::Module& module )
@@ -3730,16 +3896,16 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
                 self.program_group_desc.miss.module = module.module;
             }
         )
-        .def_property( "missEntryFunctionName",
+        .def_prop_rw( "missEntryFunctionName",
             []( pyoptix::ProgramGroupDesc& self )
             { return self.entryFunctionName0; },
-            []( pyoptix::ProgramGroupDesc& self, const std::string& name )
+            []( pyoptix::ProgramGroupDesc& self, const pyoptix::StrOrBytes& name )
             {
                 self.program_group_desc.kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
                 self.entryFunctionName0      = name;
             }
         )
-        .def_property( "exceptionModule",
+        .def_prop_rw( "exceptionModule",
             []( pyoptix::ProgramGroupDesc& self )
             { return pyoptix::Module{ self.program_group_desc.exception.module }; },
             []( pyoptix::ProgramGroupDesc& self, const pyoptix::Module& module )
@@ -3748,16 +3914,16 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
                 self.program_group_desc.exception.module = module.module;
             }
         )
-        .def_property( "exceptionEntryFunctionName",
+        .def_prop_rw( "exceptionEntryFunctionName",
             []( pyoptix::ProgramGroupDesc& self )
             { return self.entryFunctionName0; },
-            []( pyoptix::ProgramGroupDesc& self, const std::string& name )
+            []( pyoptix::ProgramGroupDesc& self, const pyoptix::StrOrBytes& name )
             {
                 self.program_group_desc.kind = OPTIX_PROGRAM_GROUP_KIND_EXCEPTION;
                 self.entryFunctionName0      = name;
             }
         )
-        .def_property( "callablesModuleDC",
+        .def_prop_rw( "callablesModuleDC",
             []( pyoptix::ProgramGroupDesc& self )
             { return pyoptix::Module{ self.program_group_desc.callables.moduleDC }; },
             []( pyoptix::ProgramGroupDesc& self, const pyoptix::Module& module )
@@ -3766,16 +3932,16 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
                 self.program_group_desc.callables.moduleDC = module.module;
             }
         )
-        .def_property( "callablesEntryFunctionNameDC",
+        .def_prop_rw( "callablesEntryFunctionNameDC",
             []( pyoptix::ProgramGroupDesc& self )
             { return self.entryFunctionName0; },
-            []( pyoptix::ProgramGroupDesc& self, const std::string& name )
+            []( pyoptix::ProgramGroupDesc& self, const pyoptix::StrOrBytes& name )
             {
                 self.program_group_desc.kind = OPTIX_PROGRAM_GROUP_KIND_CALLABLES;
                 self.entryFunctionName0      = name;
             }
         )
-        .def_property( "callablesModuleCC",
+        .def_prop_rw( "callablesModuleCC",
             []( pyoptix::ProgramGroupDesc& self )
             { return pyoptix::Module{ self.program_group_desc.callables.moduleCC }; },
             []( pyoptix::ProgramGroupDesc& self, const pyoptix::Module& module )
@@ -3784,16 +3950,16 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
                 self.program_group_desc.callables.moduleCC = module.module;
             }
         )
-        .def_property( "callablesEntryFunctionNameCC",
+        .def_prop_rw( "callablesEntryFunctionNameCC",
             []( pyoptix::ProgramGroupDesc& self )
             { return self.entryFunctionName1; },
-            []( pyoptix::ProgramGroupDesc& self, const std::string& name )
+            []( pyoptix::ProgramGroupDesc& self, const pyoptix::StrOrBytes& name )
             {
                 self.program_group_desc.kind = OPTIX_PROGRAM_GROUP_KIND_CALLABLES;
                 self.entryFunctionName1      = name;
             }
         )
-        .def_property( "hitgroupModuleCH",
+        .def_prop_rw( "hitgroupModuleCH",
             []( pyoptix::ProgramGroupDesc& self )
             { return pyoptix::Module{ self.program_group_desc.hitgroup.moduleCH }; },
             []( pyoptix::ProgramGroupDesc& self, const pyoptix::Module& module )
@@ -3802,16 +3968,16 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
                 self.program_group_desc.hitgroup.moduleCH = module.module;
             }
         )
-        .def_property( "hitgroupEntryFunctionNameCH",
+        .def_prop_rw( "hitgroupEntryFunctionNameCH",
             []( pyoptix::ProgramGroupDesc& self )
             { return self.entryFunctionName0; },
-            []( pyoptix::ProgramGroupDesc& self, const std::string& name )
+            []( pyoptix::ProgramGroupDesc& self, const pyoptix::StrOrBytes& name )
             {
                 self.program_group_desc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
                 self.entryFunctionName0      = name;
             }
         )
-        .def_property( "hitgroupModuleAH",
+        .def_prop_rw( "hitgroupModuleAH",
             []( pyoptix::ProgramGroupDesc& self )
             { return pyoptix::Module{ self.program_group_desc.hitgroup.moduleAH }; },
             []( pyoptix::ProgramGroupDesc& self, const pyoptix::Module& module )
@@ -3820,16 +3986,16 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
                 self.program_group_desc.hitgroup.moduleAH = module.module;
             }
         )
-        .def_property( "hitgroupEntryFunctionNameAH",
+        .def_prop_rw( "hitgroupEntryFunctionNameAH",
             []( pyoptix::ProgramGroupDesc& self )
             { return self.entryFunctionName1; },
-            []( pyoptix::ProgramGroupDesc& self, const std::string& name )
+            []( pyoptix::ProgramGroupDesc& self, const pyoptix::StrOrBytes& name )
             {
                 self.program_group_desc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
                 self.entryFunctionName1      = name;
             }
         )
-        .def_property( "hitgroupModuleIS",
+        .def_prop_rw( "hitgroupModuleIS",
             []( pyoptix::ProgramGroupDesc& self )
             { return pyoptix::Module{ self.program_group_desc.hitgroup.moduleIS }; },
             []( pyoptix::ProgramGroupDesc& self, const pyoptix::Module& module )
@@ -3838,10 +4004,10 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
                 self.program_group_desc.hitgroup.moduleIS = module.module;
             }
         )
-        .def_property( "hitgroupEntryFunctionNameIS",
+        .def_prop_rw( "hitgroupEntryFunctionNameIS",
             []( pyoptix::ProgramGroupDesc& self )
             { return self.entryFunctionName2; },
-            []( pyoptix::ProgramGroupDesc& self, const std::string& name )
+            []( pyoptix::ProgramGroupDesc& self, const pyoptix::StrOrBytes& name )
             {
                 self.program_group_desc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
                 self.entryFunctionName2      = name;
@@ -3851,14 +4017,14 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
 
 
 #if OPTIX_VERSION >= 70400
-    py::class_<pyoptix::ProgramGroupOptions>(m, "ProgramGroupOptions")
+    nb::class_<pyoptix::ProgramGroupOptions>(m, "ProgramGroupOptions")
         .def(
-            py::init< 
+            nb::init< 
                 pyoptix::PayloadType
                 >(),
-            py::arg( "payloadType" ) = pyoptix::PayloadType{}
+            nb::arg( "payloadType" ) = pyoptix::PayloadType{}
         )
-        .def_property( "payloadType",
+        .def_prop_rw( "payloadType",
             // This doesnt do what you probably want it to so disable it
             //[](const pyoptix::ProgramGroupOptions& self)
             //{ return self.payload_type; },
@@ -3872,61 +4038,61 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
 #endif // OPTIX_VERSION >= 70400
 
 
-    py::class_<pyoptix::PipelineCompileOptions>(m, "PipelineCompileOptions")
+    nb::class_<pyoptix::PipelineCompileOptions>(m, "PipelineCompileOptions")
         .def(
-            py::init<
-                bool,
+            nb::init<
+                pyoptix::LooseBool,
                 uint32_t,
                 int32_t,
                 int32_t,
                 uint32_t,
-                const char*
+                const std::optional<pyoptix::StrOrBytes>&
                 IF_OPTIX71( COMMA int32_t )
 	    >(),
-            py::arg( "usesMotionBlur" )=0,
-            py::arg( "traversableGraphFlags" )=0u,
-            py::arg( "numPayloadValues" )=0,
-            py::arg( "numAttributeValues" )=0,
-            py::arg( "exceptionFlags" )=0u,
-            py::arg( "pipelineLaunchParamsVariableName" )=nullptr
-            IF_OPTIX71( COMMA py::arg( "usesPrimitiveTypeFlags" )=0 )
+            nb::arg( "usesMotionBlur" )=false,
+            nb::arg( "traversableGraphFlags" )=0u,
+            nb::arg( "numPayloadValues" )=0,
+            nb::arg( "numAttributeValues" )=0,
+            nb::arg( "exceptionFlags" )=0u,
+            nb::arg( "pipelineLaunchParamsVariableName" ) = nb::none()
+            IF_OPTIX71( COMMA nb::arg( "usesPrimitiveTypeFlags" )=0 )
             )
-        .def_property( "usesMotionBlur",
+        .def_prop_rw( "usesMotionBlur",
             [](const pyoptix::PipelineCompileOptions& self)
             { return self.options.usesMotionBlur; },
-            [](pyoptix::PipelineCompileOptions& self, bool val)
+            [](pyoptix::PipelineCompileOptions& self, pyoptix::LooseBool val)
             { self.options.usesMotionBlur = val; }
         )
-        .def_property( "traversableGraphFlags",
+        .def_prop_rw( "traversableGraphFlags",
             [](const pyoptix::PipelineCompileOptions& self)
             { return self.options.traversableGraphFlags; },
             [](pyoptix::PipelineCompileOptions& self, uint32_t val)
             { self.options.traversableGraphFlags = val; }
         )
-        .def_property( "numPayloadValues",
+        .def_prop_rw( "numPayloadValues",
             [](const pyoptix::PipelineCompileOptions& self)
             { return self.options.numPayloadValues; },
             [](pyoptix::PipelineCompileOptions& self, int val)
             { self.options.numPayloadValues = val; }
         )
-        .def_property( "numAttributeValues",
+        .def_prop_rw( "numAttributeValues",
             [](const pyoptix::PipelineCompileOptions& self)
             { return self.options.numAttributeValues; },
             [](pyoptix::PipelineCompileOptions& self, int val)
             { self.options.numAttributeValues = val; }
         )
-        .def_property( "exceptionFlags",
+        .def_prop_rw( "exceptionFlags",
             [](const pyoptix::PipelineCompileOptions& self)
             { return self.options.exceptionFlags; },
             [](pyoptix::PipelineCompileOptions& self, uint32_t val)
             { self.options.exceptionFlags = val; }
         )
-        .def_readwrite(
+        .def_rw(
             "pipelineLaunchParamsVariableName",
             &pyoptix::PipelineCompileOptions::pipelineLaunchParamsVariableName
         )
 #if OPTIX_VERSION >= 70100
-        .def_property( "usesPrimitiveTypeFlags",
+        .def_prop_rw( "usesPrimitiveTypeFlags",
             [](const pyoptix::PipelineCompileOptions& self)
             { return self.options.usesPrimitiveTypeFlags; },
             [](pyoptix::PipelineCompileOptions& self, uint32_t val)
@@ -3934,30 +4100,30 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
         )
 #endif
         ;
-    py::class_<pyoptix::PipelineLinkOptions>(m, "PipelineLinkOptions")
+    nb::class_<pyoptix::PipelineLinkOptions>(m, "PipelineLinkOptions")
         .def(
-            py::init<
+            nb::init<
                 uint32_t
 #if OPTIX_VERSION < 70700
                 COMMA OptixCompileDebugLevel
 #endif
         >(),
-            py::arg( "maxTraceDepth" ) = 0u
+            nb::arg( "maxTraceDepth" ) = 0u
 #if OPTIX_VERSION < 70700
-            COMMA py::arg( "debugLevel"       ) = 
+            COMMA nb::arg( "debugLevel"       ) = 
             IF_OPTIX71_ELSE( 
                 OPTIX_COMPILE_DEBUG_LEVEL_DEFAULT, OPTIX_COMPILE_DEBUG_LEVEL_LINEINFO 
                 )
 #endif
             )
-        .def_property( "maxTraceDepth",
+        .def_prop_rw( "maxTraceDepth",
             [](const pyoptix::PipelineLinkOptions& self)
             { return self.options.maxTraceDepth; },
             [](pyoptix::PipelineLinkOptions& self, uint32_t val)
             { self.options.maxTraceDepth = val; }
             )
 #if OPTIX_VERSION < 70700
-        .def_property( "debugLevel",
+        .def_prop_rw( "debugLevel",
             [](const pyoptix::PipelineLinkOptions& self)
             { return self.options.debugLevel; },
             [](pyoptix::PipelineLinkOptions& self, OptixCompileDebugLevel val)
@@ -3966,9 +4132,9 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
 #endif
         ;
 
-    py::class_<pyoptix::ShaderBindingTable>(m, "ShaderBindingTable")
+    nb::class_<pyoptix::ShaderBindingTable>(m, "ShaderBindingTable")
         .def(
-            py::init<
+            nb::init<
                 CUdeviceptr,
                 CUdeviceptr,
                 CUdeviceptr,
@@ -3981,79 +4147,79 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
                 uint32_t,
                 uint32_t
                 >(),
-            py::arg( "raygenRecord"            ) = 0,
-            py::arg( "exceptionRecord"         ) = 0,
-            py::arg( "missRecordBase"          ) = 0,
-            py::arg( "missRecordStrideInBytes" ) = 0,
-            py::arg( "missRecordCount"         ) = 0,
-            py::arg( "hitgroupRecordBase"          ) = 0,
-            py::arg( "hitgroupRecordStrideInBytes" ) = 0,
-            py::arg( "hitgroupRecordCount"         ) = 0,
-            py::arg( "callablesRecordBase"          ) = 0,
-            py::arg( "callablesRecordStrideInBytes" ) = 0,
-            py::arg( "callablesRecordCount"         ) = 0
+            nb::arg( "raygenRecord"            ) = 0,
+            nb::arg( "exceptionRecord"         ) = 0,
+            nb::arg( "missRecordBase"          ) = 0,
+            nb::arg( "missRecordStrideInBytes" ) = 0,
+            nb::arg( "missRecordCount"         ) = 0,
+            nb::arg( "hitgroupRecordBase"          ) = 0,
+            nb::arg( "hitgroupRecordStrideInBytes" ) = 0,
+            nb::arg( "hitgroupRecordCount"         ) = 0,
+            nb::arg( "callablesRecordBase"          ) = 0,
+            nb::arg( "callablesRecordStrideInBytes" ) = 0,
+            nb::arg( "callablesRecordCount"         ) = 0
             )
-        .def_property( "raygenRecord",
+        .def_prop_rw( "raygenRecord",
             [](const pyoptix::ShaderBindingTable& self)
             { return self.sbt.raygenRecord; },
             [](pyoptix::ShaderBindingTable& self, CUdeviceptr val)
             { self.sbt.raygenRecord = val; }
             )
-        .def_property( "exceptionRecord",
+        .def_prop_rw( "exceptionRecord",
             [](const pyoptix::ShaderBindingTable& self)
             { return self.sbt.exceptionRecord; },
             [](pyoptix::ShaderBindingTable& self, CUdeviceptr val)
             { self.sbt.exceptionRecord = val; }
             )
-        .def_property( "missRecordBase",
+        .def_prop_rw( "missRecordBase",
             [](const pyoptix::ShaderBindingTable& self)
             { return self.sbt.missRecordBase; },
             [](pyoptix::ShaderBindingTable& self, CUdeviceptr val)
             { self.sbt.missRecordBase = val; }
             )
-        .def_property( "missRecordStrideInBytes",
+        .def_prop_rw( "missRecordStrideInBytes",
             [](const pyoptix::ShaderBindingTable& self)
             { return self.sbt.missRecordStrideInBytes; },
             [](pyoptix::ShaderBindingTable& self, uint32_t val)
             { self.sbt.missRecordStrideInBytes = val; }
             )
-        .def_property( "missRecordCount",
+        .def_prop_rw( "missRecordCount",
             [](const pyoptix::ShaderBindingTable& self)
             { return self.sbt.missRecordCount; },
             [](pyoptix::ShaderBindingTable& self, uint32_t val)
             { self.sbt.missRecordCount = val; }
             )
-        .def_property( "hitgroupRecordBase",
+        .def_prop_rw( "hitgroupRecordBase",
             [](const pyoptix::ShaderBindingTable& self)
             { return self.sbt.hitgroupRecordBase; },
             [](pyoptix::ShaderBindingTable& self, CUdeviceptr val)
             { self.sbt.hitgroupRecordBase = val; }
             )
-        .def_property( "hitgroupRecordStrideInBytes",
+        .def_prop_rw( "hitgroupRecordStrideInBytes",
             [](const pyoptix::ShaderBindingTable& self)
             { return self.sbt.hitgroupRecordStrideInBytes; },
             [](pyoptix::ShaderBindingTable& self, uint32_t val)
             { self.sbt.hitgroupRecordStrideInBytes = val; }
             )
-        .def_property( "hitgroupRecordCount",
+        .def_prop_rw( "hitgroupRecordCount",
             [](const pyoptix::ShaderBindingTable& self)
             { return self.sbt.hitgroupRecordCount; },
             [](pyoptix::ShaderBindingTable& self, uint32_t val)
             { self.sbt.hitgroupRecordCount = val; }
             )
-        .def_property( "callablesRecordBase",
+        .def_prop_rw( "callablesRecordBase",
             [](const pyoptix::ShaderBindingTable& self)
             { return self.sbt.callablesRecordBase; },
             [](pyoptix::ShaderBindingTable& self, CUdeviceptr val)
             { self.sbt.callablesRecordBase = val; }
             )
-        .def_property( "callablesRecordStrideInBytes",
+        .def_prop_rw( "callablesRecordStrideInBytes",
             [](const pyoptix::ShaderBindingTable& self)
             { return self.sbt.callablesRecordStrideInBytes; },
             [](pyoptix::ShaderBindingTable& self, uint32_t val)
             { self.sbt.callablesRecordStrideInBytes = val; }
             )
-        .def_property( "callablesRecordCount",
+        .def_prop_rw( "callablesRecordCount",
             [](const pyoptix::ShaderBindingTable& self)
             { return self.sbt.callablesRecordCount; },
             [](pyoptix::ShaderBindingTable& self, uint32_t val)
@@ -4061,9 +4227,9 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
             )
         ;
 
-    py::class_<pyoptix::StackSizes>(m, "StackSizes")
+    nb::class_<pyoptix::StackSizes>(m, "StackSizes")
         .def(
-            py::init<
+            nb::init<
                 uint32_t,
                 uint32_t,
                 uint32_t,
@@ -4072,78 +4238,78 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
                 uint32_t,
                 uint32_t
                 >(),
-            py::arg( "cssRG" ) = 0,
-            py::arg( "cssMS" ) = 0,
-            py::arg( "cssCH" ) = 0,
-            py::arg( "cssAH" ) = 0,
-            py::arg( "cssIS" ) = 0,
-            py::arg( "cssCC" ) = 0,
-            py::arg( "dssDC" ) = 0
+            nb::arg( "cssRG" ) = 0,
+            nb::arg( "cssMS" ) = 0,
+            nb::arg( "cssCH" ) = 0,
+            nb::arg( "cssAH" ) = 0,
+            nb::arg( "cssIS" ) = 0,
+            nb::arg( "cssCC" ) = 0,
+            nb::arg( "dssDC" ) = 0
             )
-        .def_property( "cssRG",
+        .def_prop_rw( "cssRG",
             [](const pyoptix::StackSizes& self)         { return self.ss.cssRG; },
             [](pyoptix::StackSizes& self, uint32_t val) { self.ss.cssRG = val;  }
             )
-        .def_property( "cssMS",
+        .def_prop_rw( "cssMS",
             [](const pyoptix::StackSizes& self)         { return self.ss.cssMS; },
             [](pyoptix::StackSizes& self, uint32_t val) { self.ss.cssMS = val;  }
             )
-        .def_property( "cssCH",
+        .def_prop_rw( "cssCH",
             [](const pyoptix::StackSizes& self)         { return self.ss.cssCH; },
             [](pyoptix::StackSizes& self, uint32_t val) { self.ss.cssCH = val;  }
             )
-        .def_property( "cssAH",
+        .def_prop_rw( "cssAH",
             [](const pyoptix::StackSizes& self)         { return self.ss.cssAH; },
             [](pyoptix::StackSizes& self, uint32_t val) { self.ss.cssAH = val;  }
             )
-        .def_property( "cssIS",
+        .def_prop_rw( "cssIS",
             [](const pyoptix::StackSizes& self)         { return self.ss.cssIS; },
             [](pyoptix::StackSizes& self, uint32_t val) { self.ss.cssIS = val;  }
             )
-        .def_property( "cssCC",
+        .def_prop_rw( "cssCC",
             [](const pyoptix::StackSizes& self)         { return self.ss.cssCC; },
             [](pyoptix::StackSizes& self, uint32_t val) { self.ss.cssCC = val;  }
             )
-        .def_property( "cssRG",
+        .def_prop_rw( "cssRG",
             [](const pyoptix::StackSizes& self)         { return self.ss.cssRG; },
             [](pyoptix::StackSizes& self, uint32_t val) { self.ss.cssRG = val;  }
             )
         ;
 
 #if OPTIX_VERSION >= 70100
-    py::class_<pyoptix::BuiltinISOptions>(m, "BuiltinISOptions")
+    nb::class_<pyoptix::BuiltinISOptions>(m, "BuiltinISOptions")
         .def(
-            py::init<
+            nb::init<
                 OptixPrimitiveType, 
-                bool
+                pyoptix::LooseBool
                 IF_OPTIX74( COMMA uint32_t )
                 IF_OPTIX74( COMMA uint32_t )
             >(),
-            py::arg( "builtinISModuleType"                   ) = OPTIX_PRIMITIVE_TYPE_TRIANGLE,
-            py::arg( "usesMotionBlur"                        ) = false
-            IF_OPTIX74( COMMA py::arg( "buildFlags"          ) = 0 )
-            IF_OPTIX74( COMMA py::arg( "curveEndcapFlags"    ) = 0 )
+            nb::arg( "builtinISModuleType"                   ) = OPTIX_PRIMITIVE_TYPE_TRIANGLE,
+            nb::arg( "usesMotionBlur"                        ) = false
+            IF_OPTIX74( COMMA nb::arg( "buildFlags"          ) = 0 )
+            IF_OPTIX74( COMMA nb::arg( "curveEndcapFlags"    ) = 0 )
             )
-        .def_property( "builtinISModuleType",
+        .def_prop_rw( "builtinISModuleType",
             [](const pyoptix::BuiltinISOptions& self)
             { return self.options.builtinISModuleType; },
             [](pyoptix::BuiltinISOptions& self, OptixPrimitiveType val )
             { self.options.builtinISModuleType = val; }
         )
-        .def_property( "usesMotionBlur",
+        .def_prop_rw( "usesMotionBlur",
             [](const pyoptix::BuiltinISOptions& self)
             { return self.options.usesMotionBlur; },
-            [](pyoptix::BuiltinISOptions& self, bool val )
+            [](pyoptix::BuiltinISOptions& self, pyoptix::LooseBool val )
             { self.options.usesMotionBlur = val; }
         )
 #if OPTIX_VERSION >= 70400
-        .def_property( "buildFlags",
+        .def_prop_rw( "buildFlags",
             [](const pyoptix::BuiltinISOptions& self)
             { return self.options.buildFlags; },
             [](pyoptix::BuiltinISOptions& self, uint32_t val )
             { self.options.buildFlags = val; }
         )
-        .def_property( "curveEndcapFlags",
+        .def_prop_rw( "curveEndcapFlags",
             [](const pyoptix::BuiltinISOptions& self)
             { return self.options.curveEndcapFlags; },
             [](pyoptix::BuiltinISOptions& self, uint32_t val )
@@ -4154,9 +4320,57 @@ py::enum_<OptixExceptionCodes>(m, "ExceptionCodes", py::arithmetic())
 #endif // OPTIX_VERSION >= 70100
 
     
-    py::class_<OptixTraversableHandle>(m, "TraversableHandle")
-        .def( py::init( []()
-           { return std::unique_ptr<OptixTraversableHandle>(new OptixTraversableHandle{} ); }
-        ) )
+    // OptixTraversableHandle is a typedef for an integer, and nanobind does not allow
+    // a class to be bound to a type that its integer caster already handles.
+    // Handles are plain Python ints everywhere in this API, so this class has no use
+    // beyond keeping the optix.TraversableHandle name available.
+    nb::class_<pyoptix::TraversableHandle>(m, "TraversableHandle")
+        .def( nb::init<>() )
         ;
+
+
+    //--------------------------------------------------------------------------
+    //
+    // Behavior that pybind11 provided and nanobind does not. This runs after all
+    // classes and enums are registered.
+    //
+    //--------------------------------------------------------------------------
+    {
+        nb::object enum_base = nb::module_::import_( "enum" ).attr( "Enum" );
+        // Copy the items, because the module namespace is modified in the loop
+        nb::list   items     = nb::list( m.attr( "__dict__" ).attr( "items" )() );
+
+        for( nb::handle item : items )
+        {
+            nb::object value = nb::borrow( item[1] );
+            if( !PyType_Check( value.ptr() ) )
+                continue;
+
+            if( PyObject_IsSubclass( value.ptr(), enum_base.ptr() ) == 1 )
+            {
+                // pybind11's export_values() exported every enumerator. nanobind's skips
+                // the ones that alias the value of an earlier enumerator, as Python's enum
+                // module does, e.g. the several PAYLOAD_SEMANTICS_*_NONE that are all 0.
+                // They are still members of the enum. Export them too.
+                nb::list members = nb::list( value.attr( "__members__" ).attr( "items" )() );
+                for( nb::handle member : members )
+                {
+                    nb::str name = nb::borrow<nb::str>( member[0] );
+                    if( !nb::hasattr( m, name.c_str() ) )
+                        m.attr( name.c_str() ) = member[1];
+                }
+            }
+            else
+            {
+                // A class that defines __eq__ but not __hash__ is unhashable in Python.
+                // Types created from C++ do not get that rule applied automatically, and
+                // would be hashed by identity while being compared by value.
+                nb::object type_dict = value.attr( "__dict__" );
+                const bool has_eq    = nb::cast<bool>( type_dict.attr( "__contains__" )( "__eq__" ) );
+                const bool has_hash  = nb::cast<bool>( type_dict.attr( "__contains__" )( "__hash__" ) );
+                if( has_eq && !has_hash )
+                    value.attr( "__hash__" ) = nb::none();
+            }
+        }
+    }
 }

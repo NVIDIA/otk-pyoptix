@@ -68,8 +68,10 @@ jobs:
             CUDAToolkit_ROOT=/opt/cuda
             PATH="$PATH:/opt/cuda/bin"
             SKBUILD_CMAKE_DEFINE="CUDA_cudart_LIBRARY=/opt/cuda/lib/libcudart_static.a"
-          # MSVC reads extra options from CL. PyOptiX's single pybind11 source
-          # exceeds the default COFF section limit without /bigobj. Also avoid
+          # MSVC reads extra options from CL. PyOptiX's single binding source
+          # exceeded the default COFF section limit without /bigobj when it
+          # used pybind11; keep it until it is shown to be unneeded with
+          # nanobind. Also avoid
           # the constexpr std::mutex that crashes with an msvcp140.dll older
           # than 14.40, as on user machines without a recent VC++
           # Redistributable. Use the dash form so that no shell rewrites

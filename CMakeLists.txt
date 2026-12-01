@@ -12,11 +12,11 @@ project(
 )
 
 #------------------------------------------------------------------------------
-# Python and pybind11
+# Python and nanobind
 #------------------------------------------------------------------------------
 
-find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
-find_package(pybind11 CONFIG REQUIRED)
+find_package(Python 3.10 REQUIRED COMPONENTS Interpreter Development.Module)
+find_package(nanobind CONFIG REQUIRED)
 
 #------------------------------------------------------------------------------
 # Fetch OptiX headers from NVIDIA/optix-dev repository
@@ -48,13 +48,14 @@ endif()
 # Main build
 #------------------------------------------------------------------------------
 
-python_add_library(_optix MODULE src/main.cpp WITH_SOABI)
+# NB_STATIC builds the nanobind runtime into the module, so the wheel contains
+# a single extension file.
+nanobind_add_module(_optix NB_STATIC src/main.cpp)
 
 target_link_libraries(_optix PRIVATE
     OptiX::OptiX
     CUDA::cuda_driver
     CUDA::cudart
-    pybind11::headers
 )
 
 target_compile_features(_optix PRIVATE cxx_std_17)
