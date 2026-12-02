@@ -8,8 +8,8 @@ digest DIRECTORY
     Print one SHA-256 that covers the name and content of every wheel in
     DIRECTORY. In the C locale it equals ``sha256sum *.whl | sha256sum``.
 check PLATFORM DIRECTORY
-    Check that DIRECTORY holds the wheels that the platform workflow should
-    build for the version in pyproject.toml.
+    Check that DIRECTORY holds the one stable ABI wheel that the platform
+    workflow should build for the version in pyproject.toml.
 collect --tag TAG --out DIRECTORY --sdist DIRECTORY --wheels PLATFORM=DIRECTORY ...
     Check that the wheels and the sdist are exactly what a release of TAG
     should publish, and copy them to one directory.
@@ -78,6 +78,25 @@ def _check_metadata(source: str, metadata, version: str) -> None:
         raise SystemExit(f"{source}: version {metadata['Version']} does not match the expected version {version}")
 
 
+def _check_stable_abi(wheel: Path, member: str, data: bytes) -> None:
+    """Check that an extension module really uses the stable ABI, as the wheel tag claims.
+
+    nanobind quietly builds a version-specific module if it cannot build a stable ABI one,
+    and the wheel would still get the abi3 tag.
+    """
+    if member.endswith(".so"):
+        # nanobind names a stable ABI extension _optix.abi3.so, and a version-specific one
+        # _optix.cpython-312-x86_64-linux-gnu.so.
+        if not member.endswith(".abi3.so"):
+            raise SystemExit(f"{wheel.name}: {member} is not a stable ABI extension, its name must end with .abi3.so")
+    else:
+        # The name of a .pyd does not say. A stable ABI module imports python3.dll, and a
+        # version-specific one imports a DLL such as python312.dll.
+        imports = {name.lower() for name in re.findall(rb"python3\d*\.dll", data, re.IGNORECASE)}
+        if imports != {b"python3.dll"}:
+            raise SystemExit(f"{wheel.name}: {member} is not a stable ABI extension, it imports {sorted(imports)}")
+
+
 def _check_wheel(wheel: Path, version: str) -> None:
     with zipfile.ZipFile(wheel) as archive:
         top_level = {name.split("/")[0] for name in archive.namelist()}
@@ -90,12 +109,15 @@ def _check_wheel(wheel: Path, version: str) -> None:
             raise SystemExit(f"{wheel.name}: expected one .dist-info directory, found {sorted(dist_infos)}")
         (dist_info,) = dist_infos
         metadata = BytesParser().parsebytes(archive.read(f"{dist_info}/METADATA"))
-        for name in archive.namelist():
-            if name.endswith((".so", ".pyd")):
-                data = archive.read(name)
-                found = [library.decode() for library in CUDA_RUNTIME_LIBRARIES if library in data]
-                if found:
-                    raise SystemExit(f"{wheel.name}: {name} refers to the CUDA runtime library {found}")
+        extensions = [name for name in archive.namelist() if name.endswith((".so", ".pyd"))]
+        if not extensions:
+            raise SystemExit(f"{wheel.name}: the wheel contains no extension module")
+        for name in extensions:
+            data = archive.read(name)
+            found = [library.decode() for library in CUDA_RUNTIME_LIBRARIES if library in data]
+            if found:
+                raise SystemExit(f"{wheel.name}: {name} refers to the CUDA runtime library {found}")
+            _check_stable_abi(wheel, name, data)
     _check_metadata(wheel.name, metadata, version)
     if metadata.get_all("Requires-Dist"):
         raise SystemExit(f"{wheel.name}: the wheel must not declare dependencies: {metadata.get_all('Requires-Dist')}")
@@ -120,27 +142,39 @@ def _pyproject() -> dict:
     return tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
 
 
+def _stable_abi_python_tag(pyproject: dict) -> str:
+    """Return the Python tag of the stable ABI wheel, such as "cp312", after checking the settings.
+
+    One wheel per platform is built against the stable ABI of that Python version and works with
+    every newer Python. Settings that disagree would still build, but pip would reject the wheel
+    on some Pythons and try to build the sdist instead.
+    """
+    py_api = pyproject["tool"]["scikit-build"]["wheel"]["py-api"]
+    if not re.fullmatch(r"cp3\d+", py_api):
+        raise SystemExit(f"Unsupported tool.scikit-build.wheel.py-api: {py_api}")
+    selectors = pyproject["tool"]["cibuildwheel"]["build"]
+    if selectors != [f"{py_api}-*"]:
+        raise SystemExit(f"tool.cibuildwheel.build must be [\"{py_api}-*\"] to match py-api, found {selectors}")
+    requires_python = pyproject["project"]["requires-python"]
+    if requires_python != f">=3.{py_api.removeprefix('cp3')}":
+        raise SystemExit(f"project.requires-python must be \">=3.{py_api.removeprefix('cp3')}\" to match py-api, found {requires_python}")
+    return py_api
+
+
 def check(platform: str, directory: Path, version: str) -> list[Path]:
-    """Check the wheels built for one platform and return them."""
-    # The Python versions come from the same list that cibuildwheel builds.
-    expected = set()
-    for selector in _pyproject()["tool"]["cibuildwheel"]["build"]:
-        if not re.fullmatch(r"cp3\d+-\*", selector):
-            raise SystemExit(f"Unsupported tool.cibuildwheel.build selector: {selector}")
-        expected.add(selector.removesuffix("-*"))
+    """Check the wheel built for one platform and return it."""
+    python_tag = _stable_abi_python_tag(_pyproject())
 
     wheels = _wheels(directory)
-    found = []
+    if len(wheels) != 1:
+        raise SystemExit(f"{platform}: expected one {python_tag}-abi3 wheel, found {[wheel.name for wheel in wheels]}")
     for wheel in wheels:
-        python_tag, abi_tag, platform_tag = _wheel_tags(wheel)
-        if abi_tag != python_tag:
-            raise SystemExit(f"{wheel.name}: expected the {python_tag} ABI")
+        wheel_python_tag, abi_tag, platform_tag = _wheel_tags(wheel)
+        if (wheel_python_tag, abi_tag) != (python_tag, "abi3"):
+            raise SystemExit(f"{wheel.name}: expected the {python_tag}-abi3 tags")
         if not PLATFORM_TAGS[platform].fullmatch(platform_tag):
             raise SystemExit(f"{wheel.name}: unexpected {platform} platform tag {platform_tag}")
         _check_wheel(wheel, version)
-        found.append(python_tag)
-    if sorted(found) != sorted(expected):
-        raise SystemExit(f"{platform}: expected wheels for {sorted(expected)}, found {sorted(found)}")
     return wheels
 
 
@@ -191,7 +225,7 @@ def main() -> None:
         print(digest(args.directory))
     elif args.command == "check":
         wheels = check(args.platform, args.directory, _pyproject()["project"]["version"])
-        print(f"Checked {len(wheels)} {args.platform} wheels:")
+        print(f"Checked the {args.platform} wheel:")
         for wheel in wheels:
             print(f"  {wheel.name}")
     else:

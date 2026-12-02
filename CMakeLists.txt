@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style
 # license that can be found in the LICENSE file.
 
-cmake_minimum_required(VERSION 3.17...3.31)
+cmake_minimum_required(VERSION 3.26...3.31)
 
 # Use scikit-build-core provided project name and version
 project(
@@ -15,7 +15,10 @@ project(
 # Python and nanobind
 #------------------------------------------------------------------------------
 
-find_package(Python 3.10 REQUIRED COMPONENTS Interpreter Development.Module)
+# The extension targets the stable ABI of Python 3.12 (wheel.py-api in pyproject.toml).
+# nanobind only builds a stable ABI extension if the Development.SABIModule component is
+# found, and otherwise falls back to a version-specific one without any message.
+find_package(Python 3.12 REQUIRED COMPONENTS Interpreter Development.Module Development.SABIModule)
 find_package(nanobind CONFIG REQUIRED)
 
 #------------------------------------------------------------------------------
@@ -48,9 +51,10 @@ endif()
 # Main build
 #------------------------------------------------------------------------------
 
-# NB_STATIC builds the nanobind runtime into the module, so the wheel contains
-# a single extension file.
-nanobind_add_module(_optix NB_STATIC src/main.cpp)
+# STABLE_ABI builds against the Python stable ABI (abi3), so one extension file works with
+# every Python 3.12 or newer. NB_STATIC builds the nanobind runtime into the module, so the
+# wheel contains a single extension file.
+nanobind_add_module(_optix STABLE_ABI NB_STATIC src/main.cpp)
 
 target_link_libraries(_optix PRIVATE
     OptiX::OptiX
