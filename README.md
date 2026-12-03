@@ -23,7 +23,7 @@ git clone https://github.com/NVIDIA/otk-pyoptix
 ### Dependencies
 
 #### Python
-Python versions 3.10+ are supported.
+Python 3.12 and newer is supported. The wheels use the Python stable ABI, so one wheel per platform works with every supported Python version.
 
 #### CUDA Toolkit
 Install [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) version 10.0 or newer.
