@@ -2661,13 +2661,15 @@ NB_MODULE( _optix, m )
         .value( "PRIMITIVE_TYPE_TRIANGLE", OPTIX_PRIMITIVE_TYPE_TRIANGLE )
         .export_values();
 
-    nb::enum_<OptixPrimitiveTypeFlags>(m, "PmitiveTypeFlags", nb::is_arithmetic() )
+    nb::enum_<OptixPrimitiveTypeFlags>(m, "PrimitiveTypeFlags", nb::is_arithmetic() )
         .value( "PRIMITIVE_TYPE_FLAGS_CUSTOM", OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM )
         .value( "PRIMITIVE_TYPE_FLAGS_ROUND_QUADRATIC_BSPLINE", OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_QUADRATIC_BSPLINE )
         .value( "PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BSPLINE", OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BSPLINE )
         .value( "PRIMITIVE_TYPE_FLAGS_ROUND_LINEAR", OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_LINEAR )
         .value( "PRIMITIVE_TYPE_FLAGS_TRIANGLE", OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE )
         .export_values();
+    // Earlier releases exposed this enum under a misspelled name; keep it working.
+    m.attr( "PmitiveTypeFlags" ) = m.attr( "PrimitiveTypeFlags" );
 #endif
 
     nb::enum_<OptixBuildInputType>(m, "BuildInputType", nb::is_arithmetic())
