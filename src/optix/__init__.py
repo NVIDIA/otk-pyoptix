@@ -17,7 +17,7 @@ For installation instructions and documentation, visit:
 https://github.com/NVIDIA/otk-pyoptix
 """
 
-__version__ = "9.1.4"
+__version__ = "9.1.5"
 __author__ = "R. Keith Morley"
 __license__ = "BSD-3-Clause"
 
